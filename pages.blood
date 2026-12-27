@@ -1,5 +1,5 @@
 /// Telemetry pages: overview, services, traces, logs, metrics.
-namespace blaple
+namespace blotel
 
 /// Everything a page needs about the signed-in viewer.
 pub struct Viewer {

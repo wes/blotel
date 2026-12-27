@@ -1,5 +1,5 @@
 /// Server-rendered HTML: layout, widgets, and the stylesheet.
-namespace blaple
+namespace blotel
 
 pub const STYLE: str = r###"
 :root {
@@ -91,14 +91,14 @@ pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -
     b.open("head", [])
     b.element("meta", [("charset", "utf-8")], "")
     b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
-    b.element("title", [], "$title · Blaple")
+    b.element("title", [], "$title · Blotel")
     b.open("style", [])
     b.raw_trusted(STYLE)
     b.close("style")
     b.close("head")
     b.open("body", [])
     b.open("div", [("class", "top")])
-    b.element("span", [("class", "logo")], "blaple")
+    b.element("span", [("class", "logo")], "blotel")
     b.open("nav", [])
     nav_link(mut b, "/app", "Overview", active)
     nav_link(mut b, "/app/services", "Services", active)
@@ -130,7 +130,7 @@ pub fn bare_page(title: str, body: html.Html) -> http.Response {
     b.open("head", [])
     b.element("meta", [("charset", "utf-8")], "")
     b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
-    b.element("title", [], "$title · Blaple")
+    b.element("title", [], "$title · Blotel")
     b.open("style", [])
     b.raw_trusted(STYLE)
     b.close("style")

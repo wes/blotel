@@ -1,11 +1,11 @@
 services:
-  blaple:
+  blotel:
     build: .
     ports:
       - "4318:4318"
     volumes:
-      - blaple-data:/data
+      - blotel-data:/data
     restart: unless-stopped
 
 volumes:
-  blaple-data:
+  blotel-data:

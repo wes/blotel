@@ -1,5 +1,5 @@
 /// Read-side queries backing the dashboard.
-namespace blaple
+namespace blotel
 
 pub const NS_PER_MS: i64 = 1_000_000
 pub const NS_PER_MIN: i64 = 60_000_000_000

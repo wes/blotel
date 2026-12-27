@@ -1,5 +1,5 @@
 /// Database schema and small shared helpers (time, hex, ids).
-namespace blaple
+namespace blotel
 
 pub const SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS orgs(

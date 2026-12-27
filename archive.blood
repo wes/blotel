@@ -3,7 +3,7 @@
 /// Logs older than an org's `retention_days` are exported to gzipped NDJSON
 /// files under `<data_dir>/archives/org_<id>/` and then deleted from the hot
 /// store. Spans and metric points past retention are pruned in place.
-namespace blaple
+namespace blotel
 
 pub const ARCHIVE_BATCH: i64 = 50_000
 

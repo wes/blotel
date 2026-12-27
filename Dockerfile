@@ -11,18 +11,18 @@ WORKDIR /src
 COPY package.blood package.lock blood-lint.json ./
 RUN blood pkg fetch
 COPY *.blood ./
-RUN blood build blaple.main -o /out/blaple
+RUN blood build blotel.main -o /out/blotel
 
 # Runtime stage: one binary, one data volume, one port.
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 1000 --create-home blaple \
-    && mkdir -p /data && chown blaple:blaple /data
-COPY --from=build /out/blaple /usr/local/bin/blaple
-USER blaple
-ENV BLAPLE_DATA_DIR=/data \
-    BLAPLE_PORT=4318
+    && useradd --system --uid 1000 --create-home blotel \
+    && mkdir -p /data && chown blotel:blotel /data
+COPY --from=build /out/blotel /usr/local/bin/blotel
+USER blotel
+ENV BLOTEL_DATA_DIR=/data \
+    BLOTEL_PORT=4318
 EXPOSE 4318
 VOLUME /data
-CMD ["blaple"]
+CMD ["blotel"]

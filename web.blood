@@ -1,5 +1,5 @@
 /// HTTP routing: OTLP ingest endpoints, auth pages, and the dashboard app.
-namespace blaple
+namespace blotel
 
 priv fn redirect(location: str) -> http.Response {
     http.Response.status(303).with_header("location", location)
@@ -11,7 +11,7 @@ priv fn session_cookie(req: http.Request) -> Option<str> {
 }
 
 priv fn cookie_opts() -> http.CookieOptions {
-    // `secure: false`: self-hosted Blaple commonly runs on plain HTTP behind
+    // `secure: false`: self-hosted Blotel commonly runs on plain HTTP behind
     // a LAN or a TLS-terminating proxy; the cookie stays HttpOnly + Lax.
     http.CookieOptions { secure: false, max_age: .Some(30 * 24 * 3600) }
 }
@@ -84,7 +84,7 @@ pub fn slugify(s: str) -> str {
 priv fn login_form(error: str) -> http.Response {
     let b: html.Buffer = html.Buffer.with_capacity(2048)
     b.open("div", [("class", "auth")])
-    b.element("h1", [], "blaple")
+    b.element("h1", [], "blotel")
     b.element("p", [("class", "note")], "Sign in to your observability workspace.")
     if !error.is_empty() {
         b.element("div", [("class", "err-box")], error)
@@ -103,7 +103,7 @@ priv fn login_form(error: str) -> http.Response {
 priv fn setup_form(error: str) -> http.Response {
     let b: html.Buffer = html.Buffer.with_capacity(2048)
     b.open("div", [("class", "auth")])
-    b.element("h1", [], "Welcome to blaple")
+    b.element("h1", [], "Welcome to blotel")
     b.element("p", [("class", "note")], "Create the first admin account and organization.")
     if !error.is_empty() {
         b.element("div", [("class", "err-box")], error)
@@ -150,7 +150,7 @@ priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db }
         b.text("New key (copy it now, it is not shown again): ")
         b.element("code", [], new_key.clone())
         b.close("div")
-        b.element("p", [("class", "note")], "Point any OpenTelemetry SDK at this server: OTEL_EXPORTER_OTLP_ENDPOINT=http://<host>:<port> OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_HEADERS=\"x-blaple-ingest-key=$new_key\"")
+        b.element("p", [("class", "note")], "Point any OpenTelemetry SDK at this server: OTEL_EXPORTER_OTLP_ENDPOINT=http://<host>:<port> OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_HEADERS=\"x-blotel-ingest-key=$new_key\"")
     }
     b.open("table", [])
     b.raw_trusted("<tr><th>Name</th><th>Key</th><th>Created</th><th></th></tr>")
@@ -521,7 +521,7 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
 }
 
 /// The HTTP application layer serving ingest and dashboard.
-pub layer BlapleApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub layer BlotelApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let rts: Vec<http.Endpoint> = app_routes()
         for i in 0..rts.len() {

@@ -1,20 +1,20 @@
-/// Blaple: self-hosted, multi-tenant observability on OTLP + SQLite.
+/// Blotel: self-hosted, multi-tenant observability on OTLP + SQLite.
 ///
 /// One process serves the OTLP/HTTP ingest endpoints, the dashboard, the
 /// uptime-monitor prober, and the log-archive/retention job. State is one
-/// SQLite database plus archive files under `BLAPLE_DATA_DIR`.
+/// SQLite database plus archive files under `BLOTEL_DATA_DIR`.
 ///
 /// Environment:
-///   BLAPLE_PORT      listen port (default 4318, the OTLP/HTTP port)
-///   BLAPLE_DATA_DIR  data directory (default ./data)
-namespace blaple
+///   BLOTEL_PORT      listen port (default 4318, the OTLP/HTTP port)
+///   BLOTEL_DATA_DIR  data directory (default ./data)
+namespace blotel
 
 priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback.clone()
 }
 
 priv fn env_port() -> u16 needs { std.sys.Env } {
-    let raw: str = env_str("BLAPLE_PORT", "4318")
+    let raw: str = env_str("BLOTEL_PORT", "4318")
     let n: u64 = std.num.parse_u64(raw) catch { _ => 4318 }
     if n == 0 || n > 65_535 { 4318u16 } else { n.to_u16() }
 }
@@ -63,7 +63,7 @@ priv fn run_server(port: u16) -> Result<(), str>
         _ => return .Err("could not install signal handlers"),
     }
     defer signals.close() ?? ()
-    std.sys.Stdio.eprintln("blaple listening on http://0.0.0.0:$port (dashboard and OTLP ingest)")
+    std.sys.Stdio.eprintln("blotel listening on http://0.0.0.0:$port (dashboard and OTLP ingest)")
     try {
         http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
         .Ok(())
@@ -75,7 +75,7 @@ priv fn run_server(port: u16) -> Result<(), str>
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let data_dir: str = env_str("BLAPLE_DATA_DIR", "./data")
+        let data_dir: str = env_str("BLOTEL_DATA_DIR", "./data")
         let port: u16 = env_port()
         std.sys.Fs.make_dir_all(data_dir) catch {
             _ => {
@@ -83,11 +83,11 @@ pub fn main() -> u8 {
                 return 1u8
             }
         }
-        let db_path: str = std.path.join(data_dir, "blaple.db")
+        let db_path: str = std.path.join(data_dir, "blotel.db")
         let code: u8 = try {
             provide { sql.sqlite.Open(db_path, .{ readers: 2 }) } {
                 init_db()?
-                provide { BlapleApp } {
+                provide { BlotelApp } {
                     let outcome: Result<(), str> = scope {
                         let monitors = fork { monitor_loop() }
                         let retention = fork { retention_loop(data_dir) }
@@ -98,7 +98,7 @@ pub fn main() -> u8 {
                     }
                     match outcome {
                         .Ok(()) => {
-                            std.sys.Stdio.eprintln("blaple stopped cleanly")
+                            std.sys.Stdio.eprintln("blotel stopped cleanly")
                             0u8
                         },
                         .Err(msg) => {
@@ -128,7 +128,7 @@ priv fn test_app_setup() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } 
 }
 
 test "otlp traces ingest end to end over loopback http" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlapleApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         let key: str = test_app_setup()?
 
@@ -171,7 +171,7 @@ test "otlp traces ingest end to end over loopback http" {
         // Wrong key is refused.
         let one: Vec<u8> = [1u8]
         let bad: http.TestReq = http.TestReq.post("/v1/traces")
-            .bearer("blaple_ik_wrong")
+            .bearer("blotel_ik_wrong")
             .header("content-type", "application/x-protobuf")
             .body_bytes(one.view_of())
         assert http.call_req(bad).status == 401
@@ -179,7 +179,7 @@ test "otlp traces ingest end to end over loopback http" {
 }
 
 test "health, login flow and dashboard pages respond" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlapleApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         let _ = test_app_setup()?
 
@@ -193,11 +193,11 @@ test "health, login flow and dashboard pages respond" {
         let reply: http.TestRes = http.call_req(login)
         assert reply.status == 303
         let cookie: str = (reply.header("set-cookie") ?? fail std.NotFound {}).to_owned()
-        assert cookie.contains("blaple_session=")
+        assert cookie.contains("blotel_session=")
         let token: str = http.Cookie.get(cookie, SESSION_COOKIE) ?? fail std.NotFound {}
 
         let page_req: http.TestReq = http.TestReq.get("/app")
-            .header("cookie", "blaple_session=$token")
+            .header("cookie", "blotel_session=$token")
         let page_res: http.TestRes = http.call_req(page_req)
         assert page_res.status == 200
         assert page_res.body_text()?.contains("Overview")

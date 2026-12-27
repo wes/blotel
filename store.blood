@@ -1,5 +1,5 @@
 /// Writes decoded telemetry into SQLite.
-namespace blaple
+namespace blotel
 
 /// `service.name` from flattened resource attributes, with OTel's default.
 pub fn service_of(resource: [Kv]) -> str {

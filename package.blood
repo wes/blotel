@@ -1,9 +1,9 @@
-/// Blaple: self-hosted, multi-tenant observability (traces, logs, metrics,
+/// Blotel: self-hosted, multi-tenant observability (traces, logs, metrics,
 /// uptime monitors, log archives) on OTLP ingest and SQLite storage.
 Package {
-    name: "blaple"
+    name: "blotel"
     version: "0.1.0"
-    entry: "blaple.main"
+    entry: "blotel.main"
     deps: [
         Dep { name: "html", source: .Blood }
         Dep { name: "proto", source: .Blood }

@@ -1,4 +1,4 @@
-# Blaple
+# Blotel
 
 Self-hosted, multi-tenant observability (OTLP traces/logs/metrics, uptime
 monitors, log archives) in one Blood binary on SQLite. See README.md for the
@@ -7,7 +7,7 @@ feature map and architecture.
 - This is a Blood package (`package.blood` + `.blood` files). Run `blood guide`
   for syntax/laws, `blood guide std` for typed stdlib signatures.
 - Iterate with `blood test`; finish with `blood check && blood lint` and
-  `blood build blaple.main -o /tmp/blaple` for the binary.
+  `blood build blotel.main -o /tmp/blotel` for the binary.
 - File map: `db.blood` schema/helpers · `auth.blood` users/sessions/keys ·
   `otlp.blood` OTLP logs+metrics decoders · `ingest.blood` OTLP endpoints ·
   `store.blood` writes · `query.blood` reads · `monitors.blood` uptime checks ·

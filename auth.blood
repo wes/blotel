@@ -1,14 +1,14 @@
 /// Accounts, sessions and ingest keys.
 ///
 /// Passwords are hashed with salted, iterated BLAKE3 (Blood's crypto is
-/// unaudited; Blaple is a self-hosted tool, not a public identity provider).
+/// unaudited; Blotel is a self-hosted tool, not a public identity provider).
 /// Session and ingest-key tokens are 32 random bytes; only their BLAKE3 hash
 /// is stored.
-namespace blaple
+namespace blotel
 
-pub const SESSION_COOKIE: str = "blaple_session"
+pub const SESSION_COOKIE: str = "blotel_session"
 pub const SESSION_TTL_NS: i64 = 30i64 * 24 * 3600 * 1_000_000_000
-pub const KEY_PREFIX: str = "blaple_ik_"
+pub const KEY_PREFIX: str = "blotel_ik_"
 
 const PW_ITERATIONS: u64 = 50_000
 
@@ -180,6 +180,6 @@ test "register, login, sessions and ingest keys work end to end" {
         let key: str = create_ingest_key(org, "default")?
         assert key.starts_with(KEY_PREFIX)
         assert find_ingest_org(key)? == .Some(org)
-        assert find_ingest_org("blaple_ik_bogus")? is .None
+        assert find_ingest_org("blotel_ik_bogus")? is .None
     }
 }

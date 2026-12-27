@@ -3,7 +3,7 @@
 /// The published `otel` package decodes trace export requests but has no logs
 /// or metrics data model yet, so those two signals are decoded here, straight
 /// into storage-ready rows. Unknown fields are skipped, matching proto3.
-namespace blaple
+namespace blotel
 
 @derive(std.Eq, std.Show, Copy)
 pub enum OtlpError {

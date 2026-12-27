@@ -2,15 +2,15 @@
 ///
 /// Accepts `application/x-protobuf` bodies, optionally gzip-compressed,
 /// authenticated by an org ingest key in `Authorization: Bearer` or
-/// `x-blaple-ingest-key`. Matches the OTLP/HTTP 1.x exporter defaults of the
+/// `x-blotel-ingest-key`. Matches the OTLP/HTTP 1.x exporter defaults of the
 /// official OpenTelemetry SDKs (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`).
-namespace blaple
+namespace blotel
 
 pub const MAX_BODY: u64 = 64 * 1024 * 1024
 
 /// The org the request's ingest key belongs to.
 pub fn ingest_org(req: http.Request) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let key: str = req.bearer() ?? (req.header("x-blaple-ingest-key") ?? "")
+    let key: str = req.bearer() ?? (req.header("x-blotel-ingest-key") ?? "")
     if key.is_empty() { return .None }
     find_ingest_org(key)?
 }

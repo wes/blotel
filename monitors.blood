@@ -1,6 +1,6 @@
 /// Uptime monitors: HTTP checks on an interval, with a consecutive-failure
 /// threshold before a monitor is marked down.
-namespace blaple
+namespace blotel
 
 pub const CHECK_TIMEOUT_MS: u64 = 10_000
 

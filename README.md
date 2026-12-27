@@ -1,9 +1,10 @@
-# Blaple
+# Blotel
 
-Self-hosted, multi-tenant observability in one binary, written in
-[Blood](https://github.com/anomalyco/blood). A Maple-style service monitor
-that ingests standard OpenTelemetry (OTLP) and stores everything in SQLite,
-so it deploys to a single machine with nothing else to run.
+**Blood + OTel.** Self-hosted, multi-tenant observability in one binary,
+written in [Blood](https://github.com/anomalyco/blood). A Maple-style
+service monitor that ingests standard OpenTelemetry (OTLP) and stores
+everything in SQLite, so it deploys to a single machine with nothing else
+to run. Apache-2.0 licensed — the open-source one.
 
 - **Traces** — OTLP/HTTP protobuf ingest, trace search, waterfall view.
 - **Service monitoring** — per-service RED metrics (rate, errors, duration
@@ -45,22 +46,22 @@ One container, one port (4318: dashboard **and** OTLP ingest), one volume
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `BLAPLE_PORT` | `4318` | HTTP port for dashboard + ingest |
-| `BLAPLE_DATA_DIR` | `./data` | SQLite file and archive directory |
+| `BLOTEL_PORT` | `4318` | HTTP port for dashboard + ingest |
+| `BLOTEL_DATA_DIR` | `./data` | SQLite file and archive directory |
 
 Log retention (days, per org) is set in the dashboard under Settings.
 
 ## Point your OpenTelemetry SDK at it
 
-Blaple speaks OTLP/HTTP protobuf (the default of every official OTel SDK),
+Blotel speaks OTLP/HTTP protobuf (the default of every official OTel SDK),
 optionally gzip-compressed, on the standard paths `/v1/traces`, `/v1/logs`
 and `/v1/metrics`. Auth is an org ingest key, sent as a bearer token or an
-`x-blaple-ingest-key` header:
+`x-blotel-ingest-key` header:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_HEADERS="x-blaple-ingest-key=blaple_ik_..."
+export OTEL_EXPORTER_OTLP_HEADERS="x-blotel-ingest-key=blotel_ik_..."
 export OTEL_SERVICE_NAME=my-service
 ```
 
@@ -105,7 +106,7 @@ blood check && blood lint
 
 ## Honest limitations (v0)
 
-- Blood is pre-alpha; its TLS/crypto are unaudited. Run Blaple on plain HTTP
+- Blood is pre-alpha; its TLS/crypto are unaudited. Run Blotel on plain HTTP
   behind your own TLS-terminating proxy (Caddy, nginx, Traefik).
 - Passwords are salted iterated BLAKE3, not argon2; sessions are random
   tokens stored hashed. Fine for a small self-hosted team tool, not an IdP.
@@ -116,3 +117,9 @@ blood check && blood lint
 - Histogram metrics store count/sum/avg (no bucket-level percentiles).
 - SQLite on one machine: comfortable for small-team telemetry volumes, not a
   ClickHouse replacement.
+
+## License and pricing
+
+Blotel is [Apache-2.0](LICENSE): genuinely open source, self-host
+everything free forever. A hosted cloud (Starter/Pro/Dedicated) is planned;
+see [PRICING.md](PRICING.md).
