@@ -9,6 +9,7 @@ ENV PATH="/root/.blood/bin:${PATH}" \
     BLOOD_CPU=generic
 WORKDIR /src
 COPY package.blood package.lock blood-lint.json ./
+RUN blood pkg fetch
 COPY *.blood ./
 RUN blood build blaple.main -o /out/blaple
 
