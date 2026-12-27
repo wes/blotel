@@ -1,0 +1,194 @@
+/// Server-rendered HTML: layout, widgets, and the stylesheet.
+namespace blaple
+
+pub const STYLE: str = r###"
+:root {
+  --bg: #0b0d10; --surface: #14171c; --surface2: #1b1f26; --border: #262b34;
+  --text: #e6e9ee; --muted: #8a93a3; --accent: #e05252; --ok: #39b376;
+  --warn: #d9a13c; --err: #e05252; --info: #4d9fd6; --link: #7ab5e0;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.top { display: flex; align-items: center; gap: 20px; padding: 10px 24px;
+  background: var(--surface); border-bottom: 1px solid var(--border); }
+.top .logo { font-weight: 800; font-size: 17px; color: var(--accent); letter-spacing: -0.02em; }
+.top nav { display: flex; gap: 14px; flex: 1; }
+.top nav a { color: var(--muted); font-weight: 500; }
+.top nav a.active, .top nav a:hover { color: var(--text); text-decoration: none; }
+.top .who { color: var(--muted); font-size: 12px; }
+main { max-width: 1200px; margin: 0 auto; padding: 24px; }
+h1 { font-size: 22px; margin: 0 0 16px; }
+h2 { font-size: 16px; margin: 24px 0 8px; }
+table { width: 100%; border-collapse: collapse; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em; }
+tr:last-child td { border-bottom: none; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+.card .v { font-size: 24px; font-weight: 700; }
+.card .l { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+.badge.ok { background: #143626; color: var(--ok); }
+.badge.err { background: #3a1518; color: var(--err); }
+.badge.warn { background: #39300f; color: var(--warn); }
+.badge.info { background: #10293a; color: var(--info); }
+.badge.dim { background: var(--surface2); color: var(--muted); }
+form.inline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 16px; }
+input, select, button { background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 7px 10px; font: inherit; }
+button { cursor: pointer; background: var(--accent); border: none; color: #fff; font-weight: 600; }
+button.ghost { background: var(--surface2); color: var(--text); }
+.auth { max-width: 360px; margin: 10vh auto; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 10px; padding: 28px; }
+.auth h1 { color: var(--accent); }
+.auth label { display: block; color: var(--muted); font-size: 12px; margin: 12px 0 4px; }
+.auth input { width: 100%; }
+.auth button { width: 100%; margin-top: 18px; }
+.err-box { background: #2a1518; border: 1px solid #6c2830; color: #f7b2b7;
+  border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+.note { color: var(--muted); font-size: 12px; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.keybox { background: var(--surface2); border: 1px dashed var(--border); padding: 10px 12px;
+  border-radius: 6px; margin: 10px 0; word-break: break-all; }
+.bars { display: flex; align-items: flex-end; gap: 2px; height: 40px; }
+.bars span { flex: 1; background: var(--info); border-radius: 1px 1px 0 0; min-width: 2px; }
+.bars span.e { background: var(--err); }
+.waterfall { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.wrow { display: grid; grid-template-columns: 320px 1fr; gap: 10px; align-items: center;
+  font-size: 12px; padding: 3px 4px; }
+.wrow:hover { background: var(--surface2); }
+.wname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wtrack { position: relative; height: 14px; background: var(--surface2); border-radius: 3px; }
+.wbar { position: absolute; top: 2px; height: 10px; border-radius: 2px; background: var(--info); min-width: 2px; }
+.wbar.err { background: var(--err); }
+.log-body { white-space: pre-wrap; word-break: break-word; }
+.svcgrid td a { font-weight: 600; }
+.pct { color: var(--muted); }
+"###
+
+/// HTML-escapes text.
+pub fn esc(s: str) -> str {
+    html.escape_text(s)
+}
+
+priv fn nav_link(mut b: html.Buffer, href: str, label: str, active: str) {
+    let cls: str = if label == active { "active" } else { "" }
+    b.open("a", [("href", href.clone()), ("class", cls)])
+    b.text(label)
+    b.close("a")
+}
+
+/// Shared page chrome around `body`. `active` names the current nav item.
+pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -> http.Response {
+    let b: html.Buffer = html.Buffer.with_capacity(16 * 1024)
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.element("meta", [("charset", "utf-8")], "")
+    b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
+    b.element("title", [], "$title · Blaple")
+    b.open("style", [])
+    b.raw_trusted(STYLE)
+    b.close("style")
+    b.close("head")
+    b.open("body", [])
+    b.open("div", [("class", "top")])
+    b.element("span", [("class", "logo")], "blaple")
+    b.open("nav", [])
+    nav_link(mut b, "/app", "Overview", active)
+    nav_link(mut b, "/app/services", "Services", active)
+    nav_link(mut b, "/app/traces", "Traces", active)
+    nav_link(mut b, "/app/logs", "Logs", active)
+    nav_link(mut b, "/app/metrics", "Metrics", active)
+    nav_link(mut b, "/app/monitors", "Monitors", active)
+    nav_link(mut b, "/app/archives", "Archives", active)
+    nav_link(mut b, "/app/settings", "Settings", active)
+    b.close("nav")
+    b.element("span", [("class", "who")], "$org_name · $who")
+    b.open("form", [("method", "post"), ("action", "/logout"), ("style", "margin:0")])
+    b.element("button", [("class", "ghost"), ("type", "submit")], "Sign out")
+    b.close("form")
+    b.close("div")
+    b.open("main", [])
+    b.html(body)
+    b.close("main")
+    b.close("body")
+    b.close("html")
+    http.Response.html(200, b.finish())
+}
+
+/// Bare page without the app chrome (login, setup).
+pub fn bare_page(title: str, body: html.Html) -> http.Response {
+    let b: html.Buffer = html.Buffer.with_capacity(4096)
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.element("meta", [("charset", "utf-8")], "")
+    b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
+    b.element("title", [], "$title · Blaple")
+    b.open("style", [])
+    b.raw_trusted(STYLE)
+    b.close("style")
+    b.close("head")
+    b.open("body", [])
+    b.html(body)
+    b.close("body")
+    b.close("html")
+    http.Response.html(200, b.finish())
+}
+
+/// A stat card.
+pub fn card(mut b: html.Buffer, value: str, label: str) {
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "v")], value)
+    b.element("div", [("class", "l")], label)
+    b.close("div")
+}
+
+/// Renders per-minute buckets as a CSS bar chart covering `minutes` columns
+/// ending at `now_min` (minutes since the epoch).
+pub fn bars(mut b: html.Buffer, buckets: [Bucket], now_min: i64, minutes: i64) {
+    let by_min: Map<i64, (i64, i64)> = Map.new<i64, (i64, i64)>()
+    let peak: i64 = 1
+    for bk in buckets {
+        by_min.insert(bk.bucket, (bk.n, bk.errors))
+        if bk.n > peak { peak = bk.n }
+    }
+    b.open("div", [("class", "bars")])
+    let start: i64 = now_min - minutes + 1
+    for i in 0..minutes.to_u64() {
+        let m: i64 = start + i.to_i64()
+        let (n, errs): (i64, i64) = by_min.lookup(m) ?? (0, 0)
+        let pct: i64 = if n == 0 { 2 } else { 5 + (n * 95) / peak }
+        let cls: str = if errs > 0 { "e" } else { "" }
+        b.open("span", [("class", cls), ("style", "height:$pct%"), ("title", "$n")])
+        b.close("span")
+    }
+    b.close("div")
+}
+
+/// Status badge for a monitor or span.
+pub fn status_badge(mut b: html.Buffer, ok: bool, label_ok: str, label_bad: str) {
+    if ok {
+        b.element("span", [("class", "badge ok")], label_ok)
+    } else {
+        b.element("span", [("class", "badge err")], label_bad)
+    }
+}
+
+/// Milliseconds with one decimal from nanoseconds.
+pub fn ms(ns: i64) -> str {
+    let tenths: i64 = ns / 100_000
+    "${tenths / 10}.${tenths % 10}ms"
+}
+
+test "ms formats nanoseconds" {
+    assert ms(5_000_000) == "5.0ms"
+    assert ms(12_345_678) == "12.3ms"
+    assert ms(0) == "0.0ms"
+}

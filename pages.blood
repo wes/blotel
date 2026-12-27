@@ -1,0 +1,385 @@
+/// Telemetry pages: overview, services, traces, logs, metrics.
+namespace blaple
+
+/// Everything a page needs about the signed-in viewer.
+pub struct Viewer {
+    pub user_id: i64,
+    pub org_id: i64,
+    pub email: str,
+    pub org_name: str,
+}
+
+priv fn pct_ms(durs: [i64], p: u64) -> str {
+    ms(percentile(durs, p))
+}
+
+pub fn page_overview(v: Viewer) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: i64 = now_ns()
+    let since: i64 = now - 3_600_000_000_000
+    let o: Overview = overview(v.org_id, since)?
+    let lb: Vec<Bucket> = log_buckets(v.org_id, since)?
+    let services: Vec<ServiceStat> = list_services(v.org_id, since)?
+    let mons: Vec<MonitorRow> = list_monitors(v.org_id)?
+
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Overview")
+    b.open("div", [("class", "cards")])
+    card(mut b, "${o.spans_1h}", "spans / 1h")
+    card(mut b, "${o.logs_1h}", "log lines / 1h")
+    card(mut b, "${o.errors_1h}", "error spans / 1h")
+    card(mut b, "${o.services}", "active services")
+    card(mut b, "${o.monitors_up} / ${o.monitors_up + o.monitors_down}", "monitors up")
+    b.close("div")
+
+    b.element("h2", [], "Log volume (last hour)")
+    bars(mut b, lb.view_of(), now / NS_PER_MIN, 60)
+
+    b.element("h2", [], "Services (last hour)")
+    render_service_table(mut b, v.org_id, services.view_of(), since)?
+
+    b.element("h2", [], "Monitors")
+    if mons.len() == 0 {
+        b.open("p", [("class", "note")])
+        b.text("No monitors yet. ")
+        b.element("a", [("href", "/app/monitors")], "Create one")
+        b.close("p")
+    } else {
+        b.open("table", [])
+        b.raw_trusted("<tr><th>Monitor</th><th>Status</th><th class=num>Latency</th><th>Last checked</th></tr>")
+        for m in mons {
+            b.open("tr", [])
+            b.open("td", [])
+            b.element("a", [("href", "/app/monitors")], m.name.clone())
+            b.close("td")
+            b.open("td", [])
+            status_badge(mut b, m.up, "up", "down")
+            b.close("td")
+            b.element("td", [("class", "num")], "${m.last_latency_ms}ms")
+            b.element("td", [], if m.last_checked_ns > 0 { fmt_ns_short(m.last_checked_ns) } else { "never" })
+            b.close("tr")
+        }
+        b.close("table")
+    }
+    page("Overview", "Overview", v.email, v.org_name, b.finish())
+}
+
+priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [ServiceStat], since: i64)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    if services.len() == 0 {
+        b.element("p", [("class", "note")], "No spans received yet. Point an OTLP exporter at /v1/traces with your ingest key.")
+        return
+    }
+    b.open("table", [("class", "svcgrid")])
+    b.raw_trusted("<tr><th>Service</th><th class=num>Spans</th><th class=num>Requests</th><th class=num>Errors</th><th class=num>p50</th><th class=num>p95</th><th class=num>p99</th></tr>")
+    for s in services {
+        let durs: Vec<i64> = service_durations(org_id, s.service, since)?
+        b.open("tr", [])
+        b.open("td", [])
+        b.element("a", [("href", "/app/services/${s.service}")], s.service.clone())
+        b.close("td")
+        b.element("td", [("class", "num")], "${s.spans}")
+        b.element("td", [("class", "num")], "${s.requests}")
+        b.open("td", [("class", "num")])
+        if s.errors > 0 {
+            b.element("span", [("class", "badge err")], "${s.errors}")
+        } else {
+            b.text("0")
+        }
+        b.close("td")
+        b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 50))
+        b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 95))
+        b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 99))
+        b.close("tr")
+    }
+    b.close("table")
+}
+
+pub fn page_services(v: Viewer) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since: i64 = now_ns() - 3_600_000_000_000
+    let services: Vec<ServiceStat> = list_services(v.org_id, since)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Services")
+    b.element("p", [("class", "note")], "RED metrics over the last hour, from server spans received via OTLP.")
+    render_service_table(mut b, v.org_id, services.view_of(), since)?
+    page("Services", "Services", v.email, v.org_name, b.finish())
+}
+
+pub fn page_service_detail(v: Viewer, service: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: i64 = now_ns()
+    let since: i64 = now - 3_600_000_000_000
+    let eps: Vec<EndpointStat> = service_endpoints(v.org_id, service, since)?
+    let bks: Vec<Bucket> = service_buckets(v.org_id, service, since)?
+    let durs: Vec<i64> = service_durations(v.org_id, service, since)?
+
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], service.clone())
+    b.open("div", [("class", "cards")])
+    card(mut b, "${durs.len()}", "spans / 1h")
+    card(mut b, pct_ms(durs.view_of(), 50), "p50")
+    card(mut b, pct_ms(durs.view_of(), 95), "p95")
+    card(mut b, pct_ms(durs.view_of(), 99), "p99")
+    b.close("div")
+    b.element("h2", [], "Volume (last hour, red = errors)")
+    bars(mut b, bks.view_of(), now / NS_PER_MIN, 60)
+    b.element("h2", [], "Operations")
+    b.open("table", [])
+    b.raw_trusted("<tr><th>Name</th><th class=num>Hits</th><th class=num>Errors</th><th class=num>Avg</th><th class=num>Max</th></tr>")
+    for e in eps {
+        b.open("tr", [])
+        b.open("td", [])
+        b.element("a", [("href", "/app/traces?service=${service}&q=${e.name}")], e.name.clone())
+        b.close("td")
+        b.element("td", [("class", "num")], "${e.hits}")
+        b.element("td", [("class", "num")], "${e.errors}")
+        b.element("td", [("class", "num")], fmt_f64_ms(e.avg_ms))
+        b.element("td", [("class", "num")], fmt_f64_ms(e.max_ms))
+        b.close("tr")
+    }
+    b.close("table")
+    page(service, "Services", v.email, v.org_name, b.finish())
+}
+
+priv fn fmt_f64_ms(x: f64) -> str {
+    let tenths: i64 = (x * 10.0).to_i64()
+    "${tenths / 10}.${if tenths % 10 < 0 { -(tenths % 10) } else { tenths % 10 }}ms"
+}
+
+pub fn page_traces(v: Viewer, service: str, q: str, only_errors: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since: i64 = now_ns() - 86_400_000_000_000
+    let rows: Vec<TraceSummary> = search_traces(v.org_id, service, q, only_errors, since)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Traces")
+    b.open("form", [("class", "inline"), ("method", "get"), ("action", "/app/traces")])
+    b.void_element("input", [("name", "service"), ("placeholder", "service"), ("value", service.clone())])
+    b.void_element("input", [("name", "q"), ("placeholder", "span name contains…"), ("value", q.clone())])
+    b.open("label", [])
+    if only_errors {
+        b.void_element("input", [("type", "checkbox"), ("name", "errors"), ("value", "1"), ("checked", "")])
+    } else {
+        b.void_element("input", [("type", "checkbox"), ("name", "errors"), ("value", "1")])
+    }
+    b.text(" errors only")
+    b.close("label")
+    b.element("button", [("type", "submit")], "Search")
+    b.close("form")
+    if rows.len() == 0 {
+        b.element("p", [("class", "note")], "No root spans matched in the last 24 hours.")
+    } else {
+        b.open("table", [])
+        b.raw_trusted("<tr><th>When</th><th>Root span</th><th>Service</th><th class=num>Spans</th><th class=num>Duration</th><th>Status</th></tr>")
+        for t in rows {
+            b.open("tr", [])
+            b.element("td", [], fmt_ns_short(t.start_ns))
+            b.open("td", [])
+            b.element("a", [("href", "/app/traces/${t.trace_id}")], t.name.clone())
+            b.close("td")
+            b.element("td", [], t.service.clone())
+            b.element("td", [("class", "num")], "${t.span_count}")
+            b.element("td", [("class", "num")], ms(t.dur_ns))
+            b.open("td", [])
+            status_badge(mut b, t.status != 2, "ok", "error")
+            b.close("td")
+            b.close("tr")
+        }
+        b.close("table")
+    }
+    page("Traces", "Traces", v.email, v.org_name, b.finish())
+}
+
+priv fn span_depth(spans: [SpanRow], idx: u64) -> u64 {
+    let by_id: Map<str, str> = Map.new<str, str>()
+    for s in spans {
+        by_id.insert(s.span_id.clone(), s.parent_span_id.clone())
+    }
+    let depth: u64 = 0
+    let cur: str = spans[idx].parent_span_id.clone()
+    loop (guard: u64 = 0) {
+        if cur.is_empty() || guard > 32 { break }
+        depth += 1
+        cur = by_id.lookup(cur) ?? ""
+        continue(guard + 1)
+    }
+    depth
+}
+
+pub fn page_trace_detail(v: Viewer, trace_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let spans: Vec<SpanRow> = trace_spans(v.org_id, trace_id)?
+    let logs: Vec<LogRow> = search_logs(v.org_id, "", "", 0, trace_id, 0)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Trace ${trace_id[0..std.num.min<u64>(16, trace_id.len())]}…")
+    if spans.len() == 0 {
+        b.element("p", [("class", "note")], "No spans stored for this trace.")
+        return page("Trace", "Traces", v.email, v.org_name, b.finish())
+    }
+    let t0: i64 = spans[0].start_ns
+    let t_end: i64 = t0 + 1
+    for s in spans {
+        if s.start_ns + s.dur_ns > t_end { t_end = s.start_ns + s.dur_ns }
+    }
+    let total: i64 = t_end - t0
+    b.element("p", [("class", "note")], "${spans.len()} spans · total ${ms(total)} · started ${fmt_ns(t0)}")
+    b.open("div", [("class", "waterfall")])
+    for i in 0..spans.len() {
+        let s = spans.get_view(i) ?? continue
+        let depth: u64 = span_depth(spans.view_of(), i)
+        let left: i64 = (s.start_ns - t0) * 100 / total
+        let width: i64 = std.num.max<i64>(s.dur_ns * 100 / total, 1)
+        let indent: u64 = depth * 14
+        let cls: str = if s.status == 2 { "wbar err" } else { "wbar" }
+        b.open("div", [("class", "wrow")])
+        b.open("div", [("class", "wname"), ("style", "padding-left:${indent}px"), ("title", s.name.clone())])
+        b.text("${s.service} · ${s.name} ")
+        b.element("span", [("class", "pct")], ms(s.dur_ns))
+        b.close("div")
+        b.open("div", [("class", "wtrack")])
+        b.open("div", [("class", cls), ("style", "left:$left%;width:$width%")])
+        b.close("div")
+        b.close("div")
+        b.close("div")
+    }
+    b.close("div")
+    if logs.len() > 0 {
+        b.element("h2", [], "Logs in this trace")
+        render_log_table(mut b, logs.view_of())
+    }
+    page("Trace", "Traces", v.email, v.org_name, b.finish())
+}
+
+pub fn render_log_table(mut b: html.Buffer, rows: [LogRow]) {
+    b.open("table", [])
+    b.raw_trusted("<tr><th>When</th><th>Level</th><th>Service</th><th>Message</th><th>Trace</th></tr>")
+    for r in rows {
+        let (bcls, blabel): (str, str) = if r.severity >= 17 {
+            ("badge err", severity_label(r.severity, r.severity_text))
+        } else if r.severity >= 13 {
+            ("badge warn", severity_label(r.severity, r.severity_text))
+        } else if r.severity >= 9 {
+            ("badge info", severity_label(r.severity, r.severity_text))
+        } else {
+            ("badge dim", severity_label(r.severity, r.severity_text))
+        }
+        b.open("tr", [])
+        b.element("td", [], fmt_ns_short(r.ts_ns))
+        b.open("td", [])
+        b.element("span", [("class", bcls)], if blabel.is_empty() { "LOG" } else { blabel })
+        b.close("td")
+        b.element("td", [], r.service.clone())
+        b.open("td", [("class", "log-body")])
+        b.text(r.body.clone())
+        if r.attrs.len() > 4 {
+            b.open("details", [])
+            b.element("summary", [("class", "note")], "attributes")
+            b.element("code", [], r.attrs.clone())
+            b.close("details")
+        }
+        b.close("td")
+        b.open("td", [])
+        if !r.trace_id.is_empty() {
+            b.element("a", [("href", "/app/traces/${r.trace_id}"), ("class", "mono")], r.trace_id[0..std.num.min<u64>(8, r.trace_id.len())].clone())
+        }
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("table")
+}
+
+pub fn page_logs(v: Viewer, service: str, q: str, min_sev: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: i64 = now_ns()
+    let since: i64 = now - 86_400_000_000_000
+    let rows: Vec<LogRow> = search_logs(v.org_id, service, q, min_sev, "", since)?
+    let bks: Vec<Bucket> = log_buckets(v.org_id, now - 3_600_000_000_000)?
+    let b: html.Buffer = html.Buffer.with_capacity(16384)
+    b.element("h1", [], "Logs")
+    b.open("form", [("class", "inline"), ("method", "get"), ("action", "/app/logs")])
+    b.void_element("input", [("name", "service"), ("placeholder", "service"), ("value", service.clone())])
+    b.void_element("input", [("name", "q"), ("placeholder", "text contains…"), ("value", q.clone())])
+    b.open("select", [("name", "sev")])
+    let levels: Vec<(i64, str)> = [(0, "any level"), (9, "info+"), (13, "warn+"), (17, "error+")]
+    for (val, label) in levels {
+        if val == min_sev {
+            b.element("option", [("value", "$val"), ("selected", "")], label)
+        } else {
+            b.element("option", [("value", "$val")], label)
+        }
+    }
+    b.close("select")
+    b.element("button", [("type", "submit")], "Search")
+    b.close("form")
+    bars(mut b, bks.view_of(), now / NS_PER_MIN, 60)
+    b.element("p", [("class", "note")], "${rows.len()} lines (last 24h, newest first, max 200)")
+    render_log_table(mut b, rows.view_of())
+    page("Logs", "Logs", v.email, v.org_name, b.finish())
+}
+
+priv fn svg_chart(mut b: html.Buffer, points: [MetricPointRow]) {
+    if points.len() < 2 {
+        b.element("p", [("class", "note")], "Not enough points to chart.")
+        return
+    }
+    let lo: f64 = points[0].value
+    let hi: f64 = points[0].value
+    for p in points {
+        if p.value < lo { lo = p.value }
+        if p.value > hi { hi = p.value }
+    }
+    if hi <= lo { hi = lo + 1.0 }
+    let t0: i64 = points[0].ts_ns
+    let t1: i64 = points[points.len() - 1].ts_ns
+    let span: i64 = std.num.max<i64>(t1 - t0, 1)
+    let path: str = ""
+    for i in 0..points.len() {
+        let p: MetricPointRow = points[i]
+        let x: i64 = (p.ts_ns - t0) * 760 / span + 20
+        let y: f64 = 110.0 - (p.value - lo) / (hi - lo) * 100.0
+        let yi: i64 = y.to_i64()
+        if i == 0 {
+            path.push("M$x $yi")
+        } else {
+            path.push(" L$x $yi")
+        }
+    }
+    b.open("svg", [("viewBox", "0 0 800 130"), ("style", "width:100%;max-width:800px;background:var(--surface);border:1px solid var(--border);border-radius:8px")])
+    b.open("path", [("d", path), ("fill", "none"), ("stroke", "#4d9fd6"), ("stroke-width", "2")])
+    b.close("path")
+    b.element("text", [("x", "4"), ("y", "14"), ("fill", "#8a93a3"), ("font-size", "10")], "$hi")
+    b.element("text", [("x", "4"), ("y", "124"), ("fill", "#8a93a3"), ("font-size", "10")], "$lo")
+    b.close("svg")
+}
+
+pub fn page_metrics(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MetricInfo> = list_metrics(v.org_id)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Metrics")
+    if rows.len() == 0 {
+        b.element("p", [("class", "note")], "No metric points received yet. Send OTLP metrics to /v1/metrics.")
+    } else {
+        b.open("table", [])
+        b.raw_trusted("<tr><th>Metric</th><th>Type</th><th>Unit</th><th>Service</th><th class=num>Points</th><th>Last seen</th></tr>")
+        for m in rows {
+            b.open("tr", [])
+            b.open("td", [])
+            b.element("a", [("href", "/app/metrics/${m.name}")], m.name.clone())
+            b.close("td")
+            b.element("td", [], m.ty.clone())
+            b.element("td", [], m.unit.clone())
+            b.element("td", [], m.service.clone())
+            b.element("td", [("class", "num")], "${m.points}")
+            b.element("td", [], fmt_ns_short(m.last_ns))
+            b.close("tr")
+        }
+        b.close("table")
+    }
+    page("Metrics", "Metrics", v.email, v.org_name, b.finish())
+}
+
+pub fn page_metric_detail(v: Viewer, name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since: i64 = now_ns() - 3_600_000_000_000
+    let points: Vec<MetricPointRow> = metric_series(v.org_id, name, since)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], name.clone())
+    b.element("p", [("class", "note")], "${points.len()} points in the last hour")
+    svg_chart(mut b, points.view_of())
+    page(name, "Metrics", v.email, v.org_name, b.finish())
+}

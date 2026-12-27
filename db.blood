@@ -1,0 +1,162 @@
+/// Database schema and small shared helpers (time, hex, ids).
+namespace blaple
+
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS orgs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  retention_days INTEGER NOT NULL DEFAULT 7,
+  created_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT NOT NULL UNIQUE,
+  pw_salt TEXT NOT NULL,
+  pw_hash TEXT NOT NULL,
+  created_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memberships(
+  user_id INTEGER NOT NULL,
+  org_id INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'admin',
+  PRIMARY KEY(user_id, org_id)
+);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  org_id INTEGER NOT NULL,
+  expires_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_keys(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  created_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spans(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  trace_id TEXT NOT NULL,
+  span_id TEXT NOT NULL,
+  parent_span_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  kind INTEGER NOT NULL DEFAULT 0,
+  service TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT '',
+  start_ns INTEGER NOT NULL,
+  dur_ns INTEGER NOT NULL,
+  status INTEGER NOT NULL DEFAULT 0,
+  status_msg TEXT NOT NULL DEFAULT '',
+  attrs TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS spans_svc ON spans(org_id, service, start_ns);
+CREATE INDEX IF NOT EXISTS spans_trace ON spans(org_id, trace_id);
+CREATE INDEX IF NOT EXISTS spans_start ON spans(org_id, start_ns);
+CREATE TABLE IF NOT EXISTS logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  ts_ns INTEGER NOT NULL,
+  severity INTEGER NOT NULL DEFAULT 0,
+  severity_text TEXT NOT NULL DEFAULT '',
+  service TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  trace_id TEXT NOT NULL DEFAULT '',
+  span_id TEXT NOT NULL DEFAULT '',
+  attrs TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS logs_ts ON logs(org_id, ts_ns);
+CREATE INDEX IF NOT EXISTS logs_trace ON logs(org_id, trace_id);
+CREATE TABLE IF NOT EXISTS metric_points(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  ty TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  service TEXT NOT NULL,
+  ts_ns INTEGER NOT NULL,
+  value REAL NOT NULL DEFAULT 0,
+  count INTEGER NOT NULL DEFAULT 0,
+  sum REAL NOT NULL DEFAULT 0,
+  attrs TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS metrics_name ON metric_points(org_id, name, ts_ns);
+CREATE TABLE IF NOT EXISTS monitors(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  interval_s INTEGER NOT NULL DEFAULT 60,
+  fail_threshold INTEGER NOT NULL DEFAULT 2,
+  up INTEGER NOT NULL DEFAULT 1,
+  consecutive_fails INTEGER NOT NULL DEFAULT 0,
+  last_checked_ns INTEGER NOT NULL DEFAULT 0,
+  last_status INTEGER NOT NULL DEFAULT 0,
+  last_latency_ms INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS monitor_checks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  monitor_id INTEGER NOT NULL,
+  ts_ns INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  status INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS checks_mon ON monitor_checks(monitor_id, ts_ns);
+CREATE TABLE IF NOT EXISTS archives(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  from_ns INTEGER NOT NULL,
+  to_ns INTEGER NOT NULL,
+  rows INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  created_ns INTEGER NOT NULL
+);
+"""
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+}
+
+/// Current wall clock as nanoseconds since the Unix epoch.
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Lowercase hex of `bytes`.
+pub fn to_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        out.push(HEX_DIGITS[(b >> 4).to_u64()..((b >> 4) + 1).to_u64()])
+        out.push(HEX_DIGITS[(b & 15).to_u64()..((b & 15) + 1).to_u64()])
+    }
+    out
+}
+
+/// Formats `ns` since the Unix epoch as a UTC RFC 3339 string for display.
+pub fn fmt_ns(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+/// Short display form: "2026-12-27 16:03:21".
+pub fn fmt_ns_short(ns: i64) -> str {
+    let full: str = fmt_ns(ns)
+    if full.len() >= 19 {
+        "${full[0..10]} ${full[11..19]}"
+    } else {
+        full
+    }
+}
+
+test "hex encodes bytes" {
+    let bytes: Vec<u8> = [0u8, 15u8, 255u8, 171u8]
+    assert to_hex(bytes.view_of()) == "000fffab"
+}

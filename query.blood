@@ -1,0 +1,333 @@
+/// Read-side queries backing the dashboard.
+namespace blaple
+
+pub const NS_PER_MS: i64 = 1_000_000
+pub const NS_PER_MIN: i64 = 60_000_000_000
+
+@derive(sql.Row, std.Show)
+pub struct ServiceStat {
+    pub service: str,
+    pub spans: i64,
+    pub requests: i64,
+    pub errors: i64,
+}
+
+/// Index into `sorted` at percentile `p` (0..100), nearest-rank.
+pub fn percentile(sorted: [i64], p: u64) -> i64 {
+    if sorted.len() == 0 { return 0 }
+    let rank: u64 = (sorted.len() * p + 99) / 100
+    let idx: u64 = if rank == 0 { 0 } else { rank - 1 }
+    if idx >= sorted.len() { sorted[sorted.len() - 1] } else { sorted[idx] }
+}
+
+/// Per-service RED summary since `since_ns`.
+pub fn list_services(org_id: i64, since_ns: i64) -> Vec<ServiceStat> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT service, count(*) AS spans, sum(CASE WHEN kind = 2 THEN 1 ELSE 0 END) AS requests, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns GROUP BY service ORDER BY spans DESC LIMIT 100".query_as<ServiceStat>()?
+}
+
+@derive(sql.Row, Copy)
+priv struct DurRow {
+    dur_ns: i64,
+}
+
+/// Sorted request durations (ns) for one service, capped for percentile math.
+pub fn service_durations(org_id: i64, service: str, since_ns: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<DurRow> = sql"SELECT dur_ns FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns ORDER BY dur_ns LIMIT 10000".query_as<DurRow>()?
+    let out: Vec<i64> = []
+    for r in rows {
+        out.push(r.dur_ns)
+    }
+    out
+}
+
+@derive(sql.Row, std.Show)
+pub struct EndpointStat {
+    pub name: str,
+    pub hits: i64,
+    pub errors: i64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Top span names for one service since `since_ns`.
+pub fn service_endpoints(org_id: i64, service: str, since_ns: i64) -> Vec<EndpointStat> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, count(*) AS hits, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors, avg(dur_ns / 1000000.0) AS avg_ms, max(dur_ns / 1000000.0) AS max_ms FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns GROUP BY name ORDER BY hits DESC LIMIT 50".query_as<EndpointStat>()?
+}
+
+@derive(sql.Row, std.Show, Copy)
+pub struct Bucket {
+    pub bucket: i64,
+    pub n: i64,
+    pub errors: i64,
+}
+
+/// Per-minute span volume buckets for sparklines.
+pub fn service_buckets(org_id: i64, service: str, since_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (start_ns / 60000000000) AS bucket, count(*) AS n, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+}
+
+/// Per-minute log volume buckets; `errors` counts severity >= 17.
+pub fn log_buckets(org_id: i64, since_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (ts_ns / 60000000000) AS bucket, count(*) AS n, sum(CASE WHEN severity >= 17 THEN 1 ELSE 0 END) AS errors FROM logs WHERE org_id = $org_id AND ts_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct TraceSummary {
+    pub trace_id: str,
+    pub name: str,
+    pub service: str,
+    pub start_ns: i64,
+    pub dur_ns: i64,
+    pub status: i64,
+    pub span_count: i64,
+}
+
+/// Root spans (no parent) matching the filters, newest first.
+pub fn search_traces(org_id: i64, service: str, q: str, only_errors: bool, since_ns: i64)
+    -> Vec<TraceSummary>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let base: sql.Query = sql"SELECT r.trace_id AS trace_id, r.name AS name, r.service AS service, r.start_ns AS start_ns, r.dur_ns AS dur_ns, r.status AS status, (SELECT count(*) FROM spans c WHERE c.org_id = r.org_id AND c.trace_id = r.trace_id) AS span_count FROM spans r WHERE r.org_id = $org_id AND r.parent_span_id = '' AND r.start_ns >= $since_ns"
+    let flt: sql.Query = base
+    if !service.is_empty() {
+        flt = sql"$flt AND r.service = $service"
+    }
+    if !q.is_empty() {
+        let like: str = "%$q%"
+        flt = sql"$flt AND r.name LIKE $like"
+    }
+    if only_errors {
+        flt = sql"$flt AND r.status = 2"
+    }
+    let full: sql.Query = sql"$flt ORDER BY r.start_ns DESC LIMIT 50"
+    full.query_as<TraceSummary>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct SpanRow {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: str,
+    pub name: str,
+    pub kind: i64,
+    pub service: str,
+    pub start_ns: i64,
+    pub dur_ns: i64,
+    pub status: i64,
+    pub status_msg: str,
+    pub attrs: str,
+}
+
+/// Every span of one trace, by start time.
+pub fn trace_spans(org_id: i64, trace_id: str) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status, status_msg, attrs FROM spans WHERE org_id = $org_id AND trace_id = $trace_id ORDER BY start_ns LIMIT 1000".query_as<SpanRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct LogRow {
+    pub id: i64,
+    pub ts_ns: i64,
+    pub severity: i64,
+    pub severity_text: str,
+    pub service: str,
+    pub body: str,
+    pub trace_id: str,
+    pub attrs: str,
+}
+
+/// Log search, newest first.
+pub fn search_logs(org_id: i64, service: str, q: str, min_severity: i64, trace_id: str, since_ns: i64)
+    -> Vec<LogRow>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let flt: sql.Query = sql"SELECT id, ts_ns, severity, severity_text, service, body, trace_id, attrs FROM logs WHERE org_id = $org_id AND ts_ns >= $since_ns"
+    if !service.is_empty() {
+        flt = sql"$flt AND service = $service"
+    }
+    if !q.is_empty() {
+        let like: str = "%$q%"
+        flt = sql"$flt AND (body LIKE $like OR attrs LIKE $like)"
+    }
+    if min_severity > 0 {
+        flt = sql"$flt AND severity >= $min_severity"
+    }
+    if !trace_id.is_empty() {
+        flt = sql"$flt AND trace_id = $trace_id"
+    }
+    let full: sql.Query = sql"$flt ORDER BY ts_ns DESC LIMIT 200"
+    full.query_as<LogRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct MetricInfo {
+    pub name: str,
+    pub ty: str,
+    pub unit: str,
+    pub service: str,
+    pub points: i64,
+    pub last_ns: i64,
+}
+
+pub fn list_metrics(org_id: i64) -> Vec<MetricInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, ty, unit, service, count(*) AS points, max(ts_ns) AS last_ns FROM metric_points WHERE org_id = $org_id GROUP BY name, service ORDER BY name LIMIT 500".query_as<MetricInfo>()?
+}
+
+@derive(sql.Row, std.Show, Copy)
+pub struct MetricPointRow {
+    pub ts_ns: i64,
+    pub value: f64,
+}
+
+pub fn metric_series(org_id: i64, name: str, since_ns: i64) -> Vec<MetricPointRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ts_ns, value FROM metric_points WHERE org_id = $org_id AND name = $name AND ts_ns >= $since_ns ORDER BY ts_ns LIMIT 2000".query_as<MetricPointRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct MonitorRow {
+    pub id: i64,
+    pub name: str,
+    pub url: str,
+    pub interval_s: i64,
+    pub fail_threshold: i64,
+    pub up: bool,
+    pub consecutive_fails: i64,
+    pub last_checked_ns: i64,
+    pub last_status: i64,
+    pub last_latency_ms: i64,
+    pub last_error: str,
+}
+
+pub fn list_monitors(org_id: i64) -> Vec<MonitorRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, url, interval_s, fail_threshold, up, consecutive_fails, last_checked_ns, last_status, last_latency_ms, last_error FROM monitors WHERE org_id = $org_id ORDER BY name".query_as<MonitorRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct CheckRow {
+    pub ts_ns: i64,
+    pub ok: bool,
+    pub status: i64,
+    pub latency_ms: i64,
+    pub error: str,
+}
+
+pub fn monitor_checks(monitor_id: i64, limit: i64) -> Vec<CheckRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ts_ns, ok, status, latency_ms, error FROM monitor_checks WHERE monitor_id = $monitor_id ORDER BY ts_ns DESC LIMIT $limit".query_as<CheckRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct ArchiveRow {
+    pub id: i64,
+    pub path: str,
+    pub from_ns: i64,
+    pub to_ns: i64,
+    pub rows: i64,
+    pub bytes: i64,
+    pub created_ns: i64,
+}
+
+pub fn list_archives(org_id: i64) -> Vec<ArchiveRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, path, from_ns, to_ns, rows, bytes, created_ns FROM archives WHERE org_id = $org_id ORDER BY created_ns DESC LIMIT 200".query_as<ArchiveRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct KeyRow {
+    pub id: i64,
+    pub name: str,
+    pub prefix: str,
+    pub created_ns: i64,
+}
+
+pub fn list_keys(org_id: i64) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, prefix, created_ns FROM ingest_keys WHERE org_id = $org_id ORDER BY id".query_as<KeyRow>()?
+}
+
+@derive(sql.Row, std.Show)
+pub struct OrgRow {
+    pub id: i64,
+    pub slug: str,
+    pub name: str,
+    pub retention_days: i64,
+}
+
+pub fn get_org(org_id: i64) -> Option<OrgRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, slug, name, retention_days FROM orgs WHERE id = $org_id".query_opt<OrgRow>()?
+}
+
+pub fn user_orgs(user_id: i64) -> Vec<OrgRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT o.id AS id, o.slug AS slug, o.name AS name, o.retention_days AS retention_days FROM orgs o JOIN memberships m ON m.org_id = o.id WHERE m.user_id = $user_id ORDER BY o.id".query_as<OrgRow>()?
+}
+
+/// Overview counters for the dashboard landing page.
+@derive(std.Show, Copy)
+pub struct Overview {
+    pub spans_1h: i64 = 0,
+    pub logs_1h: i64 = 0,
+    pub errors_1h: i64 = 0,
+    pub services: i64 = 0,
+    pub monitors_up: i64 = 0,
+    pub monitors_down: i64 = 0,
+}
+
+pub fn overview(org_id: i64, since_ns: i64) -> Overview needs { sql.Db } fails { sql.Error } {
+    let o: Overview = Overview {}
+    o.spans_1h = sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns".scalar<i64>()?
+    o.logs_1h = sql"SELECT count(*) FROM logs WHERE org_id = $org_id AND ts_ns >= $since_ns".scalar<i64>()?
+    o.errors_1h = sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns AND status = 2".scalar<i64>()?
+    o.services = sql"SELECT count(DISTINCT service) FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns".scalar<i64>()?
+    o.monitors_up = sql"SELECT count(*) FROM monitors WHERE org_id = $org_id AND up = 1".scalar<i64>()?
+    o.monitors_down = sql"SELECT count(*) FROM monitors WHERE org_id = $org_id AND up = 0".scalar<i64>()?
+    o
+}
+
+test "percentile uses nearest rank" {
+    let xs: Vec<i64> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    assert percentile(xs.view_of(), 50) == 50
+    assert percentile(xs.view_of(), 95) == 100
+    assert percentile(xs.view_of(), 99) == 100
+    let empty: Vec<i64> = []
+    assert percentile(empty.view_of(), 50) == 0
+}
+
+test "service stats and trace search work over stored spans" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let _ = sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status) VALUES (1,'t1','s1','','GET /x',2,'api',1000,5000000,0), (1,'t1','s2','s1','db query',3,'api',2000,1000000,0), (1,'t2','s3','','GET /y',2,'api',3000,9000000,2), (2,'t3','s4','','other org',2,'api',1000,100,0)".exec()?
+        let stats: Vec<ServiceStat> = list_services(1, 0)?
+        assert stats.len() == 1
+        let s = stats.get_view(0) ?? fail std.NotFound {}
+        assert s.spans == 3
+        assert s.requests == 2
+        assert s.errors == 1
+        let traces: Vec<TraceSummary> = search_traces(1, "", "", false, 0)?
+        assert traces.len() == 2
+        let errs: Vec<TraceSummary> = search_traces(1, "", "", true, 0)?
+        assert errs.len() == 1
+        let t0 = errs.get_view(0) ?? fail std.NotFound {}
+        assert t0.trace_id == "t2"
+        assert trace_spans(1, "t1")?.len() == 2
+        let durs: Vec<i64> = service_durations(1, "api", 0)?
+        assert durs.len() == 3
+        assert percentile(durs.view_of(), 50) == 1000000 || percentile(durs.view_of(), 50) == 5000000
+    }
+}
+
+test "log search filters by severity, text and trace" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let batches: Vec<LogsBatch> = [LogsBatch {
+            resource: [Kv { k: "service.name", v: "api" }],
+            records: [
+                LogRec { time_ns: 100u64, severity: 17, body: "boom", trace_hex: "t1" },
+                LogRec { time_ns: 200u64, severity: 9, body: "fine" },
+            ],
+        }]
+        let _ = store_logs(1, batches.view_of())?
+        assert search_logs(1, "", "", 0, "", 0)?.len() == 2
+        assert search_logs(1, "", "boom", 0, "", 0)?.len() == 1
+        assert search_logs(1, "", "", 17, "", 0)?.len() == 1
+        assert search_logs(1, "", "", 0, "t1", 0)?.len() == 1
+        assert search_logs(1, "other", "", 0, "", 0)?.len() == 0
+    }
+}

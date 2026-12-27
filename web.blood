@@ -1,0 +1,542 @@
+/// HTTP routing: OTLP ingest endpoints, auth pages, and the dashboard app.
+namespace blaple
+
+priv fn redirect(location: str) -> http.Response {
+    http.Response.status(303).with_header("location", location)
+}
+
+priv fn session_cookie(req: http.Request) -> Option<str> {
+    let header: str = req.header("cookie") ?? return .None
+    http.Cookie.get(header, SESSION_COOKIE)
+}
+
+priv fn cookie_opts() -> http.CookieOptions {
+    // `secure: false`: self-hosted Blaple commonly runs on plain HTTP behind
+    // a LAN or a TLS-terminating proxy; the cookie stays HttpOnly + Lax.
+    http.CookieOptions { secure: false, max_age: .Some(30 * 24 * 3600) }
+}
+
+priv fn set_session_cookie(move resp: http.Response, token: str) -> http.Response {
+    let c: str = http.Cookie.format(SESSION_COOKIE, token, cookie_opts()) ?? return resp
+    resp.with_added_header("set-cookie", c)
+}
+
+priv fn clear_session_cookie(move resp: http.Response) -> http.Response {
+    let opts: http.CookieOptions = http.CookieOptions { secure: false, max_age: .Some(0) }
+    let c: str = http.Cookie.format(SESSION_COOKIE, "gone", opts) ?? return resp
+    resp.with_added_header("set-cookie", c)
+}
+
+/// The signed-in viewer, or `.None` when the request has no live session.
+priv fn viewer_of(req: http.Request) -> Option<Viewer> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let token: str = session_cookie(req) ?? return .None
+    let sess: SessionRow = find_session(token)? ?? return .None
+    let email: str = sql"SELECT email FROM users WHERE id = ${sess.user_id}".scalar_opt<str>()? ?? return .None
+    let org: OrgRow = get_org(sess.org_id)? ?? return .None
+    .Some(Viewer { user_id: sess.user_id, org_id: sess.org_id, email, org_name: org.name })
+}
+
+priv fn has_users() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM users".scalar<i64>()? > 0
+}
+
+priv fn parse_form(req: http.Request) -> Vec<(str, str)> {
+    let text: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    http.Form.parse(text)
+}
+
+priv fn form_get(pairs: [(str, str)], name: str) -> str {
+    for (k, v) in pairs {
+        if k == name { return v.clone() }
+    }
+    ""
+}
+
+priv fn query_get(req: http.Request, name: str) -> str {
+    let q: str = std.bytes.to_str(req.query()) ?? return ""
+    try {
+        std.url.query_param(q, name)?
+    } catch {
+        _ => "",
+    }
+}
+
+/// Lowercases and strips a slug to `[a-z0-9-]`.
+pub fn slugify(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c >= 65 && c <= 90 {
+            let low: u8 = (c + 32).to_u8()
+            let one: Vec<u8> = [low]
+            out.push(std.text.from_utf8(one) ?? "")
+        } else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            let one: Vec<u8> = [c.to_u8()]
+            out.push(std.text.from_utf8(one) ?? "")
+        } else if c == 32 || c == 45 || c == 95 {
+            out.push("-")
+        }
+    }
+    if out.is_empty() { "org" } else { out }
+}
+
+// --- auth pages ---
+
+priv fn login_form(error: str) -> http.Response {
+    let b: html.Buffer = html.Buffer.with_capacity(2048)
+    b.open("div", [("class", "auth")])
+    b.element("h1", [], "blaple")
+    b.element("p", [("class", "note")], "Sign in to your observability workspace.")
+    if !error.is_empty() {
+        b.element("div", [("class", "err-box")], error)
+    }
+    b.open("form", [("method", "post"), ("action", "/login")])
+    b.element("label", [], "Email")
+    b.void_element("input", [("name", "email"), ("type", "email"), ("required", "")])
+    b.element("label", [], "Password")
+    b.void_element("input", [("name", "password"), ("type", "password"), ("required", "")])
+    b.element("button", [("type", "submit")], "Sign in")
+    b.close("form")
+    b.close("div")
+    bare_page("Sign in", b.finish())
+}
+
+priv fn setup_form(error: str) -> http.Response {
+    let b: html.Buffer = html.Buffer.with_capacity(2048)
+    b.open("div", [("class", "auth")])
+    b.element("h1", [], "Welcome to blaple")
+    b.element("p", [("class", "note")], "Create the first admin account and organization.")
+    if !error.is_empty() {
+        b.element("div", [("class", "err-box")], error)
+    }
+    b.open("form", [("method", "post"), ("action", "/setup")])
+    b.element("label", [], "Organization name")
+    b.void_element("input", [("name", "org"), ("required", ""), ("placeholder", "Acme Inc")])
+    b.element("label", [], "Email")
+    b.void_element("input", [("name", "email"), ("type", "email"), ("required", "")])
+    b.element("label", [], "Password (10+ characters)")
+    b.void_element("input", [("name", "password"), ("type", "password"), ("required", ""), ("minlength", "10")])
+    b.element("button", [("type", "submit")], "Create workspace")
+    b.close("form")
+    b.close("div")
+    bare_page("Setup", b.finish())
+}
+
+// --- settings / monitors / archives pages ---
+
+priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let org: OrgRow = get_org(v.org_id)? ?? fail sql.Error.NotFound {}
+    let keys: Vec<KeyRow> = list_keys(v.org_id)?
+    let orgs: Vec<OrgRow> = user_orgs(v.user_id)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Settings")
+
+    b.element("h2", [], "Organization")
+    b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/settings")])
+    b.open("label", [])
+    b.text("Name ")
+    b.void_element("input", [("name", "name"), ("value", org.name.clone())])
+    b.close("label")
+    b.open("label", [])
+    b.text("Log retention (days) ")
+    b.void_element("input", [("name", "retention"), ("type", "number"), ("min", "1"), ("max", "3650"), ("value", "${org.retention_days}")])
+    b.close("label")
+    b.element("button", [("type", "submit")], "Save")
+    b.close("form")
+    b.element("p", [("class", "note")], "Logs older than retention are archived to gzipped NDJSON on disk, then removed from the hot store. Spans and metrics past retention are pruned.")
+
+    b.element("h2", [], "Ingest keys")
+    if !new_key.is_empty() {
+        b.open("div", [("class", "keybox")])
+        b.text("New key (copy it now, it is not shown again): ")
+        b.element("code", [], new_key.clone())
+        b.close("div")
+        b.element("p", [("class", "note")], "Point any OpenTelemetry SDK at this server: OTEL_EXPORTER_OTLP_ENDPOINT=http://<host>:<port> OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_HEADERS=\"x-blaple-ingest-key=$new_key\"")
+    }
+    b.open("table", [])
+    b.raw_trusted("<tr><th>Name</th><th>Key</th><th>Created</th><th></th></tr>")
+    for k in keys {
+        b.open("tr", [])
+        b.element("td", [], k.name.clone())
+        b.element("td", [("class", "mono")], "${k.prefix}…")
+        b.element("td", [], fmt_ns_short(k.created_ns))
+        b.open("td", [])
+        b.open("form", [("method", "post"), ("action", "/app/keys/${k.id}/delete"), ("style", "margin:0")])
+        b.element("button", [("class", "ghost"), ("type", "submit")], "Revoke")
+        b.close("form")
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("table")
+    b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/keys"), ("style", "margin-top:10px")])
+    b.void_element("input", [("name", "name"), ("placeholder", "key name"), ("required", "")])
+    b.element("button", [("type", "submit")], "Create ingest key")
+    b.close("form")
+
+    b.element("h2", [], "Your organizations")
+    b.open("table", [])
+    b.raw_trusted("<tr><th>Org</th><th>Slug</th><th></th></tr>")
+    for o in orgs {
+        b.open("tr", [])
+        b.element("td", [], o.name.clone())
+        b.element("td", [("class", "mono")], o.slug.clone())
+        b.open("td", [])
+        if o.id == v.org_id {
+            b.element("span", [("class", "badge info")], "current")
+        } else {
+            b.open("form", [("method", "post"), ("action", "/app/switch-org"), ("style", "margin:0")])
+            b.void_element("input", [("type", "hidden"), ("name", "org_id"), ("value", "${o.id}")])
+            b.element("button", [("class", "ghost"), ("type", "submit")], "Switch")
+            b.close("form")
+        }
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("table")
+    b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/orgs"), ("style", "margin-top:10px")])
+    b.void_element("input", [("name", "name"), ("placeholder", "new org name"), ("required", "")])
+    b.element("button", [("type", "submit")], "Create organization")
+    b.close("form")
+    page("Settings", "Settings", v.email, v.org_name, b.finish())
+}
+
+priv fn page_monitors(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let mons: Vec<MonitorRow> = list_monitors(v.org_id)?
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Uptime monitors")
+    b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/monitors")])
+    b.void_element("input", [("name", "name"), ("placeholder", "name"), ("required", "")])
+    b.void_element("input", [("name", "url"), ("placeholder", "https://example.com/health"), ("required", ""), ("size", "40")])
+    b.open("select", [("name", "interval")])
+    b.element("option", [("value", "30")], "every 30s")
+    b.element("option", [("value", "60"), ("selected", "")], "every 1m")
+    b.element("option", [("value", "300")], "every 5m")
+    b.element("option", [("value", "900")], "every 15m")
+    b.close("select")
+    b.open("select", [("name", "threshold")])
+    b.element("option", [("value", "1")], "down after 1 failure")
+    b.element("option", [("value", "2"), ("selected", "")], "down after 2 failures")
+    b.element("option", [("value", "5")], "down after 5 failures")
+    b.close("select")
+    b.element("button", [("type", "submit")], "Add monitor")
+    b.close("form")
+    if mons.len() == 0 {
+        b.element("p", [("class", "note")], "No monitors yet.")
+    }
+    for m in mons {
+        b.element("h2", [], m.name.clone())
+        b.open("p", [("class", "note")])
+        status_badge(mut b, m.up, "up", "down")
+        b.text(" ${m.url} · every ${m.interval_s}s · last ")
+        b.text(if m.last_checked_ns > 0 { fmt_ns_short(m.last_checked_ns) } else { "never" })
+        if m.last_status > 0 {
+            b.text(" · HTTP ${m.last_status} · ${m.last_latency_ms}ms")
+        }
+        if !m.last_error.is_empty() {
+            b.text(" · ")
+            b.element("code", [], m.last_error.clone())
+        }
+        b.text(" ")
+        b.open("form", [("method", "post"), ("action", "/app/monitors/${m.id}/delete"), ("style", "display:inline")])
+        b.element("button", [("class", "ghost"), ("type", "submit")], "Delete")
+        b.close("form")
+        b.close("p")
+        let checks: Vec<CheckRow> = monitor_checks(m.id, 60)?
+        b.open("div", [("class", "bars")])
+        loop (i: u64 = checks.len()) {
+            if i == 0 { break }
+            let c = checks.get_view(i - 1) ?? break
+            let cls: str = if c.ok { "" } else { "e" }
+            b.open("span", [("class", cls), ("style", "height:${std.num.clamp<i64>(c.latency_ms / 10 + 20, 20, 100)}%"), ("title", "${c.latency_ms}ms")])
+            b.close("span")
+            continue(i - 1)
+        }
+        b.close("div")
+    }
+    page("Monitors", "Monitors", v.email, v.org_name, b.finish())
+}
+
+priv fn page_archives(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<ArchiveRow> = list_archives(v.org_id)?
+    let b: html.Buffer = html.Buffer.with_capacity(4096)
+    b.element("h1", [], "Log archives")
+    b.element("p", [("class", "note")], "Gzipped NDJSON exports of logs past retention. Query them with jq, DuckDB, or anything that reads JSON lines.")
+    if rows.len() == 0 {
+        b.element("p", [("class", "note")], "No archives yet.")
+    } else {
+        b.open("table", [])
+        b.raw_trusted("<tr><th>Created</th><th>Range</th><th class=num>Rows</th><th class=num>Bytes</th><th></th></tr>")
+        for a in rows {
+            b.open("tr", [])
+            b.element("td", [], fmt_ns_short(a.created_ns))
+            b.element("td", [], "${fmt_ns_short(a.from_ns)} → ${fmt_ns_short(a.to_ns)}")
+            b.element("td", [("class", "num")], "${a.rows}")
+            b.element("td", [("class", "num")], "${a.bytes}")
+            b.open("td", [])
+            b.element("a", [("href", "/app/archives/${a.id}/download")], "download")
+            b.close("td")
+            b.close("tr")
+        }
+        b.close("table")
+    }
+    page("Archives", "Archives", v.email, v.org_name, b.finish())
+}
+
+priv fn download_archive(v: Viewer, archive_id: i64) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let oid: i64 = v.org_id
+    let .Some(path) = sql"SELECT path FROM archives WHERE id = $archive_id AND org_id = $oid".scalar_opt<str>()? else {
+        return http.Response.text(404, move "archive not found")
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        _ => return http.Response.text(404, move "archive file missing"),
+    }
+    let parts: Vec<str> = path.split("/")
+    let base: str = parts.pop() catch { _ => "archive.ndjson.gz" }
+    http.Response.bytes(200, move bytes)
+        .with_content_type("application/gzip")
+        .with_header("content-disposition", "attachment; filename=\"$base\"")
+}
+
+// --- route table and dispatch ---
+
+pub fn app_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/setup"),
+        http.post_route("/setup"),
+        http.get_route("/login"),
+        http.post_route("/login"),
+        http.post_route("/logout"),
+        http.get_route("/health"),
+        http.post_route("/v1/traces"),
+        http.post_route("/v1/logs"),
+        http.post_route("/v1/metrics"),
+        http.get_route("/app"),
+        http.get_route("/app/services"),
+        http.get_route("/app/services/{name}"),
+        http.get_route("/app/traces"),
+        http.get_route("/app/traces/{id}"),
+        http.get_route("/app/logs"),
+        http.get_route("/app/metrics"),
+        http.get_route("/app/metrics/{name}"),
+        http.get_route("/app/monitors"),
+        http.post_route("/app/monitors"),
+        http.post_route("/app/monitors/{id}/delete"),
+        http.get_route("/app/archives"),
+        http.get_route("/app/archives/{id}/download"),
+        http.get_route("/app/settings"),
+        http.post_route("/app/settings"),
+        http.post_route("/app/keys"),
+        http.post_route("/app/keys/{id}/delete"),
+        http.post_route("/app/orgs"),
+        http.post_route("/app/switch-org"),
+    ]
+}
+
+priv fn parse_i64_param(req: http.Request, idx: u64) -> Option<i64> {
+    let raw: str = req.param(idx) ?? return .None
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn dispatch(mut req: http.Request)
+    -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { sql.Error }
+{
+    match req.route_id() {
+        // GET /
+        0u32 => {
+            if !has_users()? { return redirect("/setup") }
+            if viewer_of(req)? is .Some(_) { redirect("/app") } else { redirect("/login") }
+        },
+        // GET /setup
+        1u32 => {
+            if has_users()? { return redirect("/login") }
+            setup_form("")
+        },
+        // POST /setup
+        2u32 => {
+            if has_users()? { return redirect("/login") }
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let email: str = form_get(pairs.view_of(), "email")
+            let password: str = form_get(pairs.view_of(), "password")
+            let org: str = form_get(pairs.view_of(), "org")
+            if email.is_empty() || password.len() < 10 || org.is_empty() {
+                return setup_form("Fill in every field; the password needs 10+ characters.")
+            }
+            let uid: i64 = register_user(email, password, org, slugify(org)) catch {
+                _ => return setup_form("Could not create the account."),
+            }
+            let org_id: i64 = first_org(uid)? ?? return setup_form("Could not create the organization.")
+            let token: str = create_session(uid, org_id) catch {
+                _ => return setup_form("Could not start a session."),
+            }
+            set_session_cookie(redirect("/app"), token)
+        },
+        // GET /login
+        3u32 => login_form(""),
+        // POST /login
+        4u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let email: str = form_get(pairs.view_of(), "email")
+            let password: str = form_get(pairs.view_of(), "password")
+            let .Some(uid) = verify_login(email, password)? else {
+                return login_form("Wrong email or password.")
+            }
+            let .Some(org_id) = first_org(uid)? else {
+                return login_form("This account belongs to no organization.")
+            }
+            let token: str = create_session(uid, org_id) catch {
+                _ => return login_form("Could not start a session."),
+            }
+            set_session_cookie(redirect("/app"), token)
+        },
+        // POST /logout
+        5u32 => {
+            if session_cookie(req) is .Some(token) {
+                delete_session(token)?
+            }
+            clear_session_cookie(redirect("/login"))
+        },
+        // GET /health
+        6u32 => http.Response.text(200, move "ok"),
+        // OTLP ingest
+        7u32 => handle_otlp(req, 0u8)?,
+        8u32 => handle_otlp(req, 1u8)?,
+        9u32 => handle_otlp(req, 2u8)?,
+        // dashboard
+        _ => {
+            let .Some(v) = viewer_of(req)? else { return redirect("/login") }
+            dispatch_app(mut req, v)?
+        },
+    }
+}
+
+priv fn dispatch_app(mut req: http.Request, v: Viewer)
+    -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { sql.Error }
+{
+    match req.route_id() {
+        10u32 => page_overview(v)?,
+        11u32 => page_services(v)?,
+        12u32 => page_service_detail(v, req.param(0) ?? "")?,
+        13u32 => page_traces(v, query_get(req, "service"), query_get(req, "q"), query_get(req, "errors") == "1")?,
+        14u32 => page_trace_detail(v, req.param(0) ?? "")?,
+        15u32 => {
+            let sev: i64 = try {
+                std.num.parse_i64(query_get(req, "sev"))?
+            } catch {
+                _ => 0,
+            }
+            page_logs(v, query_get(req, "service"), query_get(req, "q"), sev)?
+        },
+        16u32 => page_metrics(v)?,
+        17u32 => page_metric_detail(v, req.param(0) ?? "")?,
+        18u32 => page_monitors(v)?,
+        19u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let name: str = form_get(pairs.view_of(), "name")
+            let url: str = form_get(pairs.view_of(), "url")
+            let interval: i64 = try { std.num.parse_i64(form_get(pairs.view_of(), "interval"))? } catch { _ => 60 }
+            let threshold: i64 = try { std.num.parse_i64(form_get(pairs.view_of(), "threshold"))? } catch { _ => 2 }
+            if !name.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+                create_monitor(v.org_id, name, url, interval, threshold)?
+            }
+            redirect("/app/monitors")
+        },
+        20u32 => {
+            if parse_i64_param(req, 0) is .Some(id) {
+                delete_monitor(v.org_id, id)?
+            }
+            redirect("/app/monitors")
+        },
+        21u32 => page_archives(v)?,
+        22u32 => {
+            let .Some(id) = parse_i64_param(req, 0) else { return http.Response.text(400, move "bad id") }
+            download_archive(v, id)?
+        },
+        23u32 => page_settings(v, "")?,
+        24u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let name: str = form_get(pairs.view_of(), "name")
+            let retention: i64 = try { std.num.parse_i64(form_get(pairs.view_of(), "retention"))? } catch { _ => 7 }
+            let days: i64 = std.num.clamp<i64>(retention, 1, 3650)
+            let oid: i64 = v.org_id
+            if !name.is_empty() {
+                let _ = sql"UPDATE orgs SET name = $name, retention_days = $days WHERE id = $oid".exec()?
+            }
+            redirect("/app/settings")
+        },
+        25u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let name: str = form_get(pairs.view_of(), "name")
+            if name.is_empty() { return redirect("/app/settings") }
+            let key: str = create_ingest_key(v.org_id, name) catch {
+                _ => return redirect("/app/settings"),
+            }
+            page_settings(v, key)?
+        },
+        26u32 => {
+            if parse_i64_param(req, 0) is .Some(id) {
+                let oid: i64 = v.org_id
+                let _ = sql"DELETE FROM ingest_keys WHERE id = $id AND org_id = $oid".exec()?
+            }
+            redirect("/app/settings")
+        },
+        27u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let name: str = form_get(pairs.view_of(), "name")
+            if !name.is_empty() {
+                let now: i64 = now_ns()
+                let slug: str = slugify(name)
+                let created: Option<i64> = try {
+                    .Some(sql"INSERT INTO orgs(slug, name, created_ns) VALUES($slug, $name, $now) RETURNING id".scalar<i64>()?)
+                } catch {
+                    _ => .None,
+                }
+                if created is .Some(org_id) {
+                    let uid: i64 = v.user_id
+                    let _ = sql"INSERT INTO memberships(user_id, org_id, role) VALUES($uid, $org_id, 'admin')".exec()?
+                    if session_cookie(req) is .Some(token) {
+                        let _ = switch_session_org(token, org_id)?
+                    }
+                }
+            }
+            redirect("/app/settings")
+        },
+        28u32 => {
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let org_id: i64 = try { std.num.parse_i64(form_get(pairs.view_of(), "org_id"))? } catch { _ => 0 }
+            if org_id > 0 && session_cookie(req) is .Some(token) {
+                let _ = switch_session_org(token, org_id)?
+            }
+            redirect("/app")
+        },
+        _ => http.Response.text(404, move "not found"),
+    }
+}
+
+/// The HTTP application layer serving ingest and dashboard.
+pub layer BlapleApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = app_routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        try {
+            dispatch(mut req)?
+        } catch {
+            err => http.Response.error_json(500, "internal", std.text.show(err)),
+        }
+    }
+}

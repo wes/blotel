@@ -1,0 +1,492 @@
+/// OTLP/Protobuf v1 request decoders for logs and metrics over `pkg/proto`.
+///
+/// The published `otel` package decodes trace export requests but has no logs
+/// or metrics data model yet, so those two signals are decoded here, straight
+/// into storage-ready rows. Unknown fields are skipped, matching proto3.
+namespace blaple
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OtlpError {
+    Proto { err: proto.Error },
+}
+
+/// One flattened attribute, stored as JSON in the database.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Kv {
+    pub k: str,
+    pub v: str,
+}
+
+/// Log records that share one resource.
+@derive(std.Eq, std.Show)
+pub struct LogsBatch {
+    pub resource: Vec<Kv> = [],
+    pub records: Vec<LogRec> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct LogRec {
+    pub time_ns: u64 = 0u64,
+    pub observed_ns: u64 = 0u64,
+    pub severity: i64 = 0,
+    pub severity_text: str = "",
+    pub body: str = "",
+    pub attrs: Vec<Kv> = [],
+    pub trace_hex: str = "",
+    pub span_hex: str = "",
+}
+
+/// Metric points that share one resource.
+@derive(std.Eq, std.Show)
+pub struct MetricsBatch {
+    pub resource: Vec<Kv> = [],
+    pub points: Vec<MetricPoint> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct MetricPoint {
+    pub name: str = "",
+    pub unit: str = "",
+    pub ty: str = "",
+    pub ts_ns: u64 = 0u64,
+    pub value: f64 = 0.0,
+    pub count: u64 = 0u64,
+    pub sum: f64 = 0.0,
+    pub attrs: Vec<Kv> = [],
+}
+
+/// Decodes an OTLP `AnyValue` message body to display text.
+priv fn decode_any_text(mut r: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let out: str = ""
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => out = r.string(data, f)?,
+            2u32 => out = if r.bool(data, f)? { "true" } else { "false" },
+            3u32 => out = "${r.int64(data, f)?}",
+            4u32 => out = "${r.double(data, f)?}",
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let items: Vec<str> = []
+                while sub.next(data)? is .Some(af) {
+                    if af.number() == 1u32 {
+                        let vsub: proto.Reader = sub.child(data, af)?
+                        items.push(decode_any_text(mut vsub, data)?)
+                    }
+                }
+                out = std.text.join(items, ",")
+            },
+            6u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let parts: Vec<str> = []
+                while sub.next(data)? is .Some(kf) {
+                    if kf.number() == 1u32 {
+                        let ksub: proto.Reader = sub.child(data, kf)?
+                        if decode_kv(mut ksub, data)? is .Some(kv) {
+                            parts.push("${kv.k}=${kv.v}")
+                        }
+                    }
+                }
+                out = std.text.join(parts, " ")
+            },
+            7u32 => out = to_hex(r.bytes_view(data, f)?),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn decode_kv(mut r: proto.Reader, data: [u8]) -> Option<Kv> fails { proto.Error } {
+    let key: str = ""
+    let value: str = ""
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => key = r.string(data, f)?,
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                value = decode_any_text(mut sub, data)?
+            },
+            _ => (),
+        }
+    }
+    if key.is_empty() { return .None }
+    .Some(Kv { k: move key, v: move value })
+}
+
+/// Decodes a `Resource` message to flattened attributes.
+priv fn decode_resource_kvs(mut r: proto.Reader, data: [u8]) -> Vec<Kv> fails { proto.Error } {
+    let out: Vec<Kv> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1u32 {
+            let sub: proto.Reader = r.child(data, f)?
+            if decode_kv(mut sub, data)? is .Some(kv) {
+                out.push(move kv)
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_log_record(mut r: proto.Reader, data: [u8]) -> LogRec fails { proto.Error } {
+    let rec: LogRec = LogRec {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => rec.time_ns = r.fixed64(data, f)?,
+            2u32 => rec.severity = r.enum_i32(data, f)?.to_i64(),
+            3u32 => rec.severity_text = r.string(data, f)?,
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                rec.body = decode_any_text(mut sub, data)?
+            },
+            6u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_kv(mut sub, data)? is .Some(kv) {
+                    rec.attrs.push(move kv)
+                }
+            },
+            9u32 => {
+                let bs: [u8] = r.bytes_view(data, f)?
+                if bs.len() == 16 { rec.trace_hex = to_hex(bs) }
+            },
+            10u32 => {
+                let bs: [u8] = r.bytes_view(data, f)?
+                if bs.len() == 8 { rec.span_hex = to_hex(bs) }
+            },
+            11u32 => rec.observed_ns = r.fixed64(data, f)?,
+            12u32 => {
+                // event_name: keep it as the body when the body is empty.
+                let name: str = r.string(data, f)?
+                if rec.body.is_empty() { rec.body = move name }
+            },
+            _ => (),
+        }
+    }
+    rec
+}
+
+/// Decodes an OTLP/Protobuf `ExportLogsServiceRequest`.
+pub fn decode_logs_request(data: [u8]) -> Vec<LogsBatch> fails { OtlpError } {
+    let out: Vec<LogsBatch> = []
+    try {
+        let r: proto.Reader = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() != 1u32 { continue }
+            let batch: LogsBatch = LogsBatch {}
+            let sub: proto.Reader = r.child(data, f)?
+            while sub.next(data)? is .Some(rf) {
+                match rf.number() {
+                    1u32 => {
+                        let rsub: proto.Reader = sub.child(data, rf)?
+                        batch.resource = decode_resource_kvs(mut rsub, data)?
+                    },
+                    2u32 => {
+                        let ssub: proto.Reader = sub.child(data, rf)?
+                        while ssub.next(data)? is .Some(sf) {
+                            if sf.number() == 2u32 {
+                                let lsub: proto.Reader = ssub.child(data, sf)?
+                                batch.records.push(decode_log_record(mut lsub, data)?)
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            out.push(move batch)
+        }
+    } catch {
+        err => fail OtlpError.Proto { err },
+    }
+    out
+}
+
+/// Decodes a `NumberDataPoint`, writing value and timestamp into `p`.
+priv fn decode_number_point(mut r: proto.Reader, data: [u8], mut p: MetricPoint) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            3u32 => p.ts_ns = r.fixed64(data, f)?,
+            4u32 => p.value = r.double(data, f)?,
+            6u32 => p.value = r.sfixed64(data, f)?.to_f64(),
+            7u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_kv(mut sub, data)? is .Some(kv) {
+                    p.attrs.push(move kv)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_histogram_point(mut r: proto.Reader, data: [u8], mut p: MetricPoint) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            3u32 => p.ts_ns = r.fixed64(data, f)?,
+            4u32 => p.count = r.fixed64(data, f)?,
+            5u32 => p.sum = r.double(data, f)?,
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_kv(mut sub, data)? is .Some(kv) {
+                    p.attrs.push(move kv)
+                }
+            },
+            _ => (),
+        }
+    }
+    if p.count > 0 {
+        p.value = p.sum / p.count.to_f64()
+    }
+}
+
+/// Decodes one `Metric` message into zero or more points.
+priv fn decode_metric(mut r: proto.Reader, data: [u8], mut out: Vec<MetricPoint>) fails { proto.Error } {
+    let name: str = ""
+    let unit: str = ""
+    let first: u64 = out.len()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => name = r.string(data, f)?,
+            3u32 => unit = r.string(data, f)?,
+            5u32 | 7u32 => {
+                let ty: str = if f.number() == 5u32 { "gauge" } else { "sum" }
+                let sub: proto.Reader = r.child(data, f)?
+                while sub.next(data)? is .Some(pf) {
+                    if pf.number() == 1u32 {
+                        let psub: proto.Reader = sub.child(data, pf)?
+                        let p: MetricPoint = MetricPoint { ty: ty.clone() }
+                        decode_number_point(mut psub, data, mut p)?
+                        out.push(move p)
+                    }
+                }
+            },
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                while sub.next(data)? is .Some(pf) {
+                    if pf.number() == 1u32 {
+                        let psub: proto.Reader = sub.child(data, pf)?
+                        let p: MetricPoint = MetricPoint { ty: "histogram" }
+                        decode_histogram_point(mut psub, data, mut p)?
+                        out.push(move p)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for i in first..out.len() {
+        let item: [MetricPoint] = out.items.slice_mut(i, i + 1)
+        item[0].name = name.clone()
+        item[0].unit = unit.clone()
+    }
+}
+
+/// Decodes an OTLP/Protobuf `ExportMetricsServiceRequest`. Exponential
+/// histograms and summaries are skipped.
+pub fn decode_metrics_request(data: [u8]) -> Vec<MetricsBatch> fails { OtlpError } {
+    let out: Vec<MetricsBatch> = []
+    try {
+        let r: proto.Reader = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() != 1u32 { continue }
+            let batch: MetricsBatch = MetricsBatch {}
+            let sub: proto.Reader = r.child(data, f)?
+            while sub.next(data)? is .Some(rf) {
+                match rf.number() {
+                    1u32 => {
+                        let rsub: proto.Reader = sub.child(data, rf)?
+                        batch.resource = decode_resource_kvs(mut rsub, data)?
+                    },
+                    2u32 => {
+                        let ssub: proto.Reader = sub.child(data, rf)?
+                        while ssub.next(data)? is .Some(sf) {
+                            if sf.number() == 2u32 {
+                                let msub: proto.Reader = ssub.child(data, sf)?
+                                decode_metric(mut msub, data, mut batch.points)?
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            out.push(move batch)
+        }
+    } catch {
+        err => fail OtlpError.Proto { err },
+    }
+    out
+}
+
+/// Plain-text rendering of an `otel.AttrValue` (used for trace attributes).
+pub fn attr_value_text(v: otel.AttrValue) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "$n",
+        .Float(x) => "$x",
+        .Bytes(bs) => to_hex(bs.view_of()),
+        .StrArray(xs) => std.text.join(xs, ","),
+        .BoolArray(xs) => {
+            let parts: Vec<str> = []
+            for b in xs {
+                parts.push(if b { "true" } else { "false" })
+            }
+            std.text.join(parts, ",")
+        },
+        .IntArray(xs) => {
+            let parts: Vec<str> = []
+            for n in xs {
+                parts.push("$n")
+            }
+            std.text.join(parts, ",")
+        },
+        .FloatArray(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                parts.push("$x")
+            }
+            std.text.join(parts, ",")
+        },
+    }
+}
+
+/// Severity number to a canonical label, with the record's text as fallback input.
+pub fn severity_label(severity: i64, text: str) -> str {
+    if !text.is_empty() { return text.clone() }
+    if severity >= 21 { return "FATAL" }
+    if severity >= 17 { return "ERROR" }
+    if severity >= 13 { return "WARN" }
+    if severity >= 9 { return "INFO" }
+    if severity >= 5 { return "DEBUG" }
+    if severity >= 1 { return "TRACE" }
+    ""
+}
+
+// --- test helpers: hand-encoded OTLP wire bytes via proto.Writer ---
+
+priv fn test_kv(mut w: proto.Writer, field: proto.FieldNumber, k: str, v: str) {
+    let kv: u64 = w.begin_message(field)
+    w.string(1u32, k)
+    let av: u64 = w.begin_message(2u32)
+    w.string(1u32, v)
+    w.end_message(2u32, av)
+    w.end_message(field, kv)
+}
+
+test "logs request decodes resource, severity, body, ids and attrs" {
+    let w: proto.Writer = proto.Writer.new()
+    let rl: u64 = w.begin_message(1u32)
+    let res: u64 = w.begin_message(1u32)
+    test_kv(mut w, 1u32, "service.name", "api")
+    w.end_message(1u32, res)
+    let sl: u64 = w.begin_message(2u32)
+    let lr: u64 = w.begin_message(2u32)
+    w.fixed64(1u32, 1_700_000_000_000_000_000u64)
+    w.enum_i32(2u32, 13i32)
+    w.string(3u32, "WARN")
+    let body: u64 = w.begin_message(5u32)
+    w.string(1u32, "disk nearly full")
+    w.end_message(5u32, body)
+    test_kv(mut w, 6u32, "disk", "/dev/sda1")
+    let tid: Vec<u8> = [10u8, 247u8, 101u8, 25u8, 22u8, 205u8, 67u8, 221u8, 132u8, 72u8, 235u8, 33u8, 28u8, 128u8, 49u8, 156u8]
+    w.bytes(9u32, tid.view_of())
+    let sid: Vec<u8> = [183u8, 173u8, 107u8, 113u8, 105u8, 32u8, 51u8, 49u8]
+    w.bytes(10u32, sid.view_of())
+    w.end_message(2u32, lr)
+    w.end_message(2u32, sl)
+    w.end_message(1u32, rl)
+    let wire: Vec<u8> = proto.Writer.finish(move w)
+
+    let batches: Vec<LogsBatch> = decode_logs_request(wire.view_of())?
+    assert batches.len() == 1
+    let b = batches.get_view(0) ?? fail std.NotFound {}
+    assert b.resource.len() == 1
+    let r0 = b.resource.get_view(0) ?? fail std.NotFound {}
+    assert r0.k == "service.name"
+    assert r0.v == "api"
+    assert b.records.len() == 1
+    let rec = b.records.get_view(0) ?? fail std.NotFound {}
+    assert rec.severity == 13
+    assert rec.severity_text == "WARN"
+    assert rec.body == "disk nearly full"
+    assert rec.trace_hex == "0af7651916cd43dd8448eb211c80319c"
+    assert rec.span_hex == "b7ad6b7169203331"
+    assert rec.attrs.len() == 1
+}
+
+test "metrics request decodes gauge, sum and histogram points" {
+    let w: proto.Writer = proto.Writer.new()
+    let rm: u64 = w.begin_message(1u32)
+    let res: u64 = w.begin_message(1u32)
+    test_kv(mut w, 1u32, "service.name", "worker")
+    w.end_message(1u32, res)
+    let sm: u64 = w.begin_message(2u32)
+
+    let m1: u64 = w.begin_message(2u32)
+    w.string(1u32, "queue.depth")
+    let g: u64 = w.begin_message(5u32)
+    let p1: u64 = w.begin_message(1u32)
+    w.fixed64(3u32, 42u64)
+    w.present_sfixed64(6u32, 7i64)
+    w.end_message(1u32, p1)
+    w.end_message(5u32, g)
+    w.end_message(2u32, m1)
+
+    let m2: u64 = w.begin_message(2u32)
+    w.string(1u32, "requests.total")
+    w.string(3u32, "1")
+    let s: u64 = w.begin_message(7u32)
+    let p2: u64 = w.begin_message(1u32)
+    w.fixed64(3u32, 43u64)
+    w.present_double(4u32, 12.5)
+    w.end_message(1u32, p2)
+    w.enum_i32(2u32, 2i32)
+    w.bool(3u32, true)
+    w.end_message(7u32, s)
+    w.end_message(2u32, m2)
+
+    let m3: u64 = w.begin_message(2u32)
+    w.string(1u32, "latency")
+    w.string(3u32, "ms")
+    let h: u64 = w.begin_message(9u32)
+    let p3: u64 = w.begin_message(1u32)
+    w.fixed64(3u32, 44u64)
+    w.fixed64(4u32, 4u64)
+    w.present_double(5u32, 30.0)
+    let counts: Vec<u64> = [1u64, 3u64, 0u64]
+    w.packed_fixed64(6u32, counts.view_of())
+    let bounds: Vec<f64> = [5.0, 10.0]
+    w.packed_double(7u32, bounds.view_of())
+    w.end_message(1u32, p3)
+    w.enum_i32(2u32, 1i32)
+    w.end_message(9u32, h)
+    w.end_message(2u32, m3)
+
+    w.end_message(2u32, sm)
+    w.end_message(1u32, rm)
+    let wire: Vec<u8> = proto.Writer.finish(move w)
+
+    let batches: Vec<MetricsBatch> = decode_metrics_request(wire.view_of())?
+    assert batches.len() == 1
+    let b = batches.get_view(0) ?? fail std.NotFound {}
+    assert b.points.len() == 3
+    let g0 = b.points.get_view(0) ?? fail std.NotFound {}
+    assert g0.name == "queue.depth"
+    assert g0.ty == "gauge"
+    assert g0.ts_ns == 42
+    assert g0.value == 7.0
+    let s0 = b.points.get_view(1) ?? fail std.NotFound {}
+    assert s0.name == "requests.total"
+    assert s0.ty == "sum"
+    assert s0.value == 12.5
+    let h0 = b.points.get_view(2) ?? fail std.NotFound {}
+    assert h0.name == "latency"
+    assert h0.ty == "histogram"
+    assert h0.count == 4
+    assert h0.sum == 30.0
+    assert h0.value == 7.5
+}
+
+test "severity labels fall back by number" {
+    assert severity_label(17, "") == "ERROR"
+    assert severity_label(13, "") == "WARN"
+    assert severity_label(9, "custom") == "custom"
+    assert severity_label(0, "") == ""
+}

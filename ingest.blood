@@ -1,0 +1,87 @@
+/// OTLP/HTTP ingest endpoints: `/v1/traces`, `/v1/logs`, `/v1/metrics`.
+///
+/// Accepts `application/x-protobuf` bodies, optionally gzip-compressed,
+/// authenticated by an org ingest key in `Authorization: Bearer` or
+/// `x-blaple-ingest-key`. Matches the OTLP/HTTP 1.x exporter defaults of the
+/// official OpenTelemetry SDKs (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`).
+namespace blaple
+
+pub const MAX_BODY: u64 = 64 * 1024 * 1024
+
+/// The org the request's ingest key belongs to.
+pub fn ingest_org(req: http.Request) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let key: str = req.bearer() ?? (req.header("x-blaple-ingest-key") ?? "")
+    if key.is_empty() { return .None }
+    find_ingest_org(key)?
+}
+
+priv fn otlp_ok() -> http.Response {
+    // An empty ExportXxxServiceResponse message: zero bytes is a valid proto3 message.
+    let empty: Vec<u8> = []
+    http.Response.bytes(200, move empty).with_content_type("application/x-protobuf")
+}
+
+priv fn otlp_err(status: u16, message: str) -> http.Response {
+    http.Response.error_json(status, "invalid_request", message)
+}
+
+/// Decompresses the request body per `Content-Encoding`.
+priv fn otlp_body(req: http.Request) -> Result<Vec<u8>, http.Response> {
+    let enc: str = req.header("content-encoding") ?? ""
+    let raw: [u8] = req.body_bytes()
+    if enc.is_empty() || enc == "identity" {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+        buf.push_bytes(raw)
+        return .Ok(std.bytes.Bytes.into_vec(move buf))
+    }
+    if enc == "gzip" {
+        let inflated: Vec<u8> = std.compress.gzip.decompress(raw, MAX_BODY) catch {
+            _ => return .Err(otlp_err(400, "bad gzip body")),
+        }
+        return .Ok(move inflated)
+    }
+    .Err(otlp_err(415, "unsupported content-encoding; use gzip or identity"))
+}
+
+priv fn check_content_type(req: http.Request) -> Option<http.Response> {
+    let ct: str = req.header("content-type") ?? ""
+    if ct.starts_with("application/x-protobuf") { return .None }
+    .Some(otlp_err(415, "unsupported content type; send OTLP application/x-protobuf"))
+}
+
+/// One shared entry point for the three OTLP signals.
+pub fn handle_otlp(req: http.Request, signal: u8)
+    -> http.Response
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let .Some(org_id) = ingest_org(req)? else {
+        return otlp_err(401, "missing or unknown ingest key")
+    }
+    if check_content_type(req) is .Some(resp) { return resp }
+    let body: Vec<u8> = match otlp_body(req) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
+    }
+    match signal {
+        0u8 => {
+            let decoded: otel.ExportTraceRequest = otel.decode_export_trace_request(body.view_of()) catch {
+                _ => return otlp_err(400, "malformed OTLP trace request"),
+            }
+            let _ = store_traces(org_id, decoded)?
+        },
+        1u8 => {
+            let decoded: Vec<LogsBatch> = decode_logs_request(body.view_of()) catch {
+                _ => return otlp_err(400, "malformed OTLP logs request"),
+            }
+            let _ = store_logs(org_id, decoded.view_of())?
+        },
+        _ => {
+            let decoded: Vec<MetricsBatch> = decode_metrics_request(body.view_of()) catch {
+                _ => return otlp_err(400, "malformed OTLP metrics request"),
+            }
+            let _ = store_metrics(org_id, decoded.view_of())?
+        },
+    }
+    otlp_ok()
+}

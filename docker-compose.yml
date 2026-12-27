@@ -1,0 +1,11 @@
+services:
+  blaple:
+    build: .
+    ports:
+      - "4318:4318"
+    volumes:
+      - blaple-data:/data
+    restart: unless-stopped
+
+volumes:
+  blaple-data:

@@ -1,0 +1,5 @@
+.blood/
+*.o
+/blaple
+data/
+.blood-checkout/

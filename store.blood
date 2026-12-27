@@ -1,0 +1,174 @@
+/// Writes decoded telemetry into SQLite.
+namespace blaple
+
+/// `service.name` from flattened resource attributes, with OTel's default.
+pub fn service_of(resource: [Kv]) -> str {
+    for kv in resource {
+        if kv.k == "service.name" { return kv.v.clone() }
+    }
+    "unknown_service"
+}
+
+/// `deployment.environment(.name)` from flattened resource attributes.
+pub fn env_of(resource: [Kv]) -> str {
+    for kv in resource {
+        if kv.k == "deployment.environment.name" || kv.k == "deployment.environment" {
+            return kv.v.clone()
+        }
+    }
+    ""
+}
+
+pub fn kvs_json(attrs: [Kv]) -> str {
+    let owned: Vec<Kv> = []
+    for kv in attrs {
+        owned.push(kv.clone())
+    }
+    std.json.encode(owned)
+}
+
+priv fn otel_attrs_to_kvs(attrs: [otel.Attribute]) -> Vec<Kv> {
+    let out: Vec<Kv> = []
+    for a in attrs {
+        out.push(Kv { k: a.key.clone(), v: attr_value_text(a.value) })
+    }
+    out
+}
+
+priv fn status_code_int(code: otel.StatusCode) -> i64 {
+    match code {
+        .Unset => 0,
+        .Ok => 1,
+        .Error => 2,
+    }
+}
+
+/// Stores every span of a decoded trace export request. Returns rows written.
+pub fn store_traces(org_id: i64, req: otel.ExportTraceRequest) -> i64 needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql.tx_write({ mut tx =>
+        let count: i64 = 0
+        for rs in req.resource_spans {
+            let res_kvs: Vec<Kv> = otel_attrs_to_kvs(rs.resource.attributes.view_of())
+            let service: str = service_of(res_kvs.view_of())
+            let env: str = env_of(res_kvs.view_of())
+            for ss in rs.scope_spans {
+                for sp in ss.spans {
+                    let trace_id: str = sp.context.span.trace_id.to_hex()
+                    let span_id: str = sp.context.span.span_id.to_hex()
+                    let parent: str = match sp.parent_span_id {
+                        .Some(pid) => pid.to_hex(),
+                        .None => "",
+                    }
+                    let kind: i64 = otel.SpanKind.to_i32(sp.kind).to_i64()
+                    let start: i64 = sp.start_time_unix_nano.to_i64()
+                    let dur: i64 = if sp.end_time_unix_nano > sp.start_time_unix_nano {
+                        (sp.end_time_unix_nano - sp.start_time_unix_nano).to_i64()
+                    } else {
+                        0
+                    }
+                    let status: i64 = status_code_int(sp.status.code)
+                    let msg: str = sp.status.message.clone()
+                    let attrs: str = kvs_json(otel_attrs_to_kvs(sp.attributes.view_of()).view_of())
+                    let name: str = sp.name.clone()
+                    let _ = tx.exec(sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, env, start_ns, dur_ns, status, status_msg, attrs) VALUES($org_id, $trace_id, $span_id, $parent, $name, $kind, $service, $env, $start, $dur, $status, $msg, $attrs)")?
+                    count += 1
+                }
+            }
+        }
+        count
+    })?
+    n
+}
+
+/// Stores decoded log batches. Returns rows written.
+pub fn store_logs(org_id: i64, batches: [LogsBatch]) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let fallback: i64 = now_ns()
+    let n: i64 = sql.tx_write({ mut tx =>
+        let count: i64 = 0
+        for b in batches {
+            let service: str = service_of(b.resource.view_of())
+            let env: str = env_of(b.resource.view_of())
+            for rec in b.records {
+                let ts: i64 = if rec.time_ns > 0 {
+                    rec.time_ns.to_i64()
+                } else if rec.observed_ns > 0 {
+                    rec.observed_ns.to_i64()
+                } else {
+                    fallback
+                }
+                let sev: i64 = rec.severity
+                let sev_text: str = severity_label(rec.severity, rec.severity_text)
+                let body: str = rec.body.clone()
+                let trace_id: str = rec.trace_hex.clone()
+                let span_id: str = rec.span_hex.clone()
+                let attrs: str = kvs_json(rec.attrs.view_of())
+                let _ = tx.exec(sql"INSERT INTO logs(org_id, ts_ns, severity, severity_text, service, env, body, trace_id, span_id, attrs) VALUES($org_id, $ts, $sev, $sev_text, $service, $env, $body, $trace_id, $span_id, $attrs)")?
+                count += 1
+            }
+        }
+        count
+    })?
+    n
+}
+
+/// Stores decoded metric batches. Returns rows written.
+pub fn store_metrics(org_id: i64, batches: [MetricsBatch]) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let fallback: i64 = now_ns()
+    let n: i64 = sql.tx_write({ mut tx =>
+        let count: i64 = 0
+        for b in batches {
+            let service: str = service_of(b.resource.view_of())
+            for p in b.points {
+                let ts: i64 = if p.ts_ns > 0 { p.ts_ns.to_i64() } else { fallback }
+                let name: str = p.name.clone()
+                let ty: str = p.ty.clone()
+                let unit: str = p.unit.clone()
+                let value: f64 = p.value
+                let pcount: i64 = p.count.to_i64()
+                let psum: f64 = p.sum
+                let attrs: str = kvs_json(p.attrs.view_of())
+                let _ = tx.exec(sql"INSERT INTO metric_points(org_id, name, ty, unit, service, ts_ns, value, count, sum, attrs) VALUES($org_id, $name, $ty, $unit, $service, $ts, $value, $pcount, $psum, $attrs)")?
+                count += 1
+            }
+        }
+        count
+    })?
+    n
+}
+
+test "resource helpers pick service and env" {
+    let res: Vec<Kv> = [
+        Kv { k: "deployment.environment", v: "prod" },
+        Kv { k: "service.name", v: "api" },
+    ]
+    assert service_of(res.view_of()) == "api"
+    assert env_of(res.view_of()) == "prod"
+    let none: Vec<Kv> = []
+    assert service_of(none.view_of()) == "unknown_service"
+}
+
+test "logs and metrics store into sqlite" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let batches: Vec<LogsBatch> = [LogsBatch {
+            resource: [Kv { k: "service.name", v: "api" }],
+            records: [
+                LogRec { time_ns: 100u64, severity: 17, body: "boom", trace_hex: "aabb" },
+                LogRec { severity: 9, body: "hello" },
+            ],
+        }]
+        assert store_logs(7, batches.view_of())? == 2
+        let got: i64 = sql"SELECT count(*) FROM logs WHERE org_id = 7 AND service = 'api'".scalar<i64>()?
+        assert got == 2
+        let sev: str = sql"SELECT severity_text FROM logs WHERE body = 'boom'".scalar<str>()?
+        assert sev == "ERROR"
+
+        let mb: Vec<MetricsBatch> = [MetricsBatch {
+            resource: [Kv { k: "service.name", v: "worker" }],
+            points: [MetricPoint { name: "queue.depth", ty: "gauge", ts_ns: 50u64, value: 7.0 }],
+        }]
+        assert store_metrics(7, mb.view_of())? == 1
+        let v: f64 = sql"SELECT value FROM metric_points WHERE name = 'queue.depth'".scalar<f64>()?
+        assert v == 7.0
+    }
+}

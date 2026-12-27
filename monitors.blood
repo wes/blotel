@@ -1,0 +1,130 @@
+/// Uptime monitors: HTTP checks on an interval, with a consecutive-failure
+/// threshold before a monitor is marked down.
+namespace blaple
+
+pub const CHECK_TIMEOUT_MS: u64 = 10_000
+
+pub fn create_monitor(org_id: i64, name: str, url: str, interval_s: i64, fail_threshold: i64)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let iv: i64 = std.num.clamp<i64>(interval_s, 15, 86_400)
+    let th: i64 = std.num.clamp<i64>(fail_threshold, 1, 10)
+    let _ = sql"INSERT INTO monitors(org_id, name, url, interval_s, fail_threshold) VALUES($org_id, $name, $url, $iv, $th)".exec()?
+}
+
+pub fn delete_monitor(org_id: i64, monitor_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM monitors WHERE org_id = $org_id AND id = $monitor_id".exec()?
+    let _ = sql"DELETE FROM monitor_checks WHERE monitor_id = $monitor_id".exec()?
+}
+
+@derive(sql.Row)
+priv struct DueMonitor {
+    id: i64,
+    url: str,
+    fail_threshold: i64,
+    up: bool,
+    consecutive_fails: i64,
+}
+
+/// Result of probing one URL.
+@derive(std.Eq, std.Show)
+pub struct Probe {
+    pub ok: bool,
+    pub status: i64,
+    pub latency_ms: i64,
+    pub error: str,
+}
+
+/// Runs one HTTP GET; 2xx/3xx counts as up.
+pub fn probe_url(url: str) -> Probe needs { http.Client, std.sys.Clock } {
+    let started: i64 = std.sys.Clock.now().to_i64()
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: CHECK_TIMEOUT_MS, total_ms: CHECK_TIMEOUT_MS, idle_ms: 5_000 })
+        .with_max_response_bytes(256 * 1024)
+    try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        let elapsed_ms: i64 = (std.sys.Clock.now().to_i64() - started) / NS_PER_MS
+        let ok: bool = resp.status >= 200 && resp.status <= 399
+        Probe { ok, status: resp.status.to_i64(), latency_ms: elapsed_ms, error: "" }
+    } catch {
+        err => {
+            let elapsed_ms: i64 = (std.sys.Clock.now().to_i64() - started) / NS_PER_MS
+            Probe { ok: false, status: 0, latency_ms: elapsed_ms, error: std.text.show(err) }
+        }
+    }
+}
+
+/// Applies a probe result to a monitor's state machine and history.
+pub fn record_check(monitor_id: i64, fail_threshold: i64, was_up: bool, prior_fails: i64, p: Probe)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let now: i64 = now_ns()
+    let fails: i64 = if p.ok { 0 } else { prior_fails + 1 }
+    let up: bool = if p.ok { true } else if fails >= fail_threshold { false } else { was_up }
+    let ok_i: i64 = if p.ok { 1 } else { 0 }
+    let up_i: i64 = if up { 1 } else { 0 }
+    let status: i64 = p.status
+    let lat: i64 = p.latency_ms
+    let errtext: str = p.error.clone()
+    let _ = sql"INSERT INTO monitor_checks(monitor_id, ts_ns, ok, status, latency_ms, error) VALUES($monitor_id, $now, $ok_i, $status, $lat, $errtext)".exec()?
+    let _ = sql"UPDATE monitors SET up = $up_i, consecutive_fails = $fails, last_checked_ns = $now, last_status = $status, last_latency_ms = $lat, last_error = $errtext WHERE id = $monitor_id".exec()?
+}
+
+/// Probes every monitor whose interval has elapsed. Returns how many ran.
+pub fn run_due_checks()
+    -> i64
+    needs { sql.Db, http.Client, std.sys.Clock }
+    fails { sql.Error }
+{
+    let now: i64 = now_ns()
+    let due: Vec<DueMonitor> = sql"SELECT id, url, fail_threshold, up, consecutive_fails FROM monitors WHERE last_checked_ns = 0 OR last_checked_ns + interval_s * 1000000000 <= $now LIMIT 50".query_as<DueMonitor>()?
+    for m in due {
+        let p: Probe = probe_url(m.url)
+        record_check(m.id, m.fail_threshold, m.up, m.consecutive_fails, p)?
+    }
+    due.len().to_i64()
+}
+
+test "monitor goes down after the failure threshold and recovers on success" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        create_monitor(1, "api", "http://example.com/health", 30, 2)?
+        let mon: MonitorRow = (list_monitors(1)?).get(0)?
+        assert mon.up
+
+        let bad: Probe = Probe { ok: false, status: 500, latency_ms: 12, error: "" }
+        record_check(mon.id, mon.fail_threshold, true, 0, bad)?
+        let m1: MonitorRow = (list_monitors(1)?).get(0)?
+        assert m1.up
+        assert m1.consecutive_fails == 1
+
+        record_check(mon.id, mon.fail_threshold, m1.up, m1.consecutive_fails, bad)?
+        let m2: MonitorRow = (list_monitors(1)?).get(0)?
+        assert !m2.up
+        assert m2.consecutive_fails == 2
+
+        let good: Probe = Probe { ok: true, status: 200, latency_ms: 8, error: "" }
+        record_check(mon.id, mon.fail_threshold, m2.up, m2.consecutive_fails, good)?
+        let m3: MonitorRow = (list_monitors(1)?).get(0)?
+        assert m3.up
+        assert m3.consecutive_fails == 0
+        assert monitor_checks(mon.id, 10)?.len() == 3
+    }
+}
+
+test "run_due_checks probes monitors through a stubbed client" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
+        init_db()?
+        std.sys.Clock.sleep(std.time.seconds(100))
+        http.ClientStubCtrl.on_get("/health", 200, "ok")
+        create_monitor(1, "api", "http://svc.internal/health", 30, 2)?
+        assert run_due_checks()? == 1
+        let m: MonitorRow = (list_monitors(1)?).get(0)?
+        assert m.up
+        assert m.last_status == 200
+        // Not due again until the interval passes.
+        assert run_due_checks()? == 0
+    }
+}

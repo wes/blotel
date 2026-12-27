@@ -1,0 +1,205 @@
+/// Blaple: self-hosted, multi-tenant observability on OTLP + SQLite.
+///
+/// One process serves the OTLP/HTTP ingest endpoints, the dashboard, the
+/// uptime-monitor prober, and the log-archive/retention job. State is one
+/// SQLite database plus archive files under `BLAPLE_DATA_DIR`.
+///
+/// Environment:
+///   BLAPLE_PORT      listen port (default 4318, the OTLP/HTTP port)
+///   BLAPLE_DATA_DIR  data directory (default ./data)
+namespace blaple
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn env_port() -> u16 needs { std.sys.Env } {
+    let raw: str = env_str("BLAPLE_PORT", "4318")
+    let n: u64 = std.num.parse_u64(raw) catch { _ => 4318 }
+    if n == 0 || n > 65_535 { 4318u16 } else { n.to_u16() }
+}
+
+/// Probes due monitors forever; cancelled via task cancellation.
+priv fn monitor_loop()
+    needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
+{
+    loop {
+        let _: i64 = run_due_checks() catch {
+            _ => {
+                std.sys.Stdio.eprintln("monitor check pass failed")
+                0
+            },
+        }
+        std.tasks.sleep(std.time.seconds(10)) catch { _ => return }
+    }
+}
+
+/// Archives and prunes expired telemetry every 10 minutes.
+priv fn retention_loop(data_dir: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
+{
+    loop {
+        let archived: i64 = run_retention(data_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("retention pass failed")
+                0
+            },
+        }
+        if archived > 0 {
+            std.sys.Stdio.eprintln("archived $archived log rows")
+        }
+        std.tasks.sleep(std.time.seconds(600)) catch { _ => return }
+    }
+}
+
+priv fn run_server(port: u16) -> Result<(), str>
+    needs { http.App, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Stdio }
+{
+    let listener = http.listen_on(http.ANY_ADDR, port) catch {
+        _ => return .Err("could not listen on port $port"),
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        _ => return .Err("could not install signal handlers"),
+    }
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("blaple listening on http://0.0.0.0:$port (dashboard and OTLP ingest)")
+    try {
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("server stopped on an I/O error"),
+        _ => .Err("invalid route table"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let data_dir: str = env_str("BLAPLE_DATA_DIR", "./data")
+        let port: u16 = env_port()
+        std.sys.Fs.make_dir_all(data_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: cannot create data dir $data_dir")
+                return 1u8
+            }
+        }
+        let db_path: str = std.path.join(data_dir, "blaple.db")
+        let code: u8 = try {
+            provide { sql.sqlite.Open(db_path, .{ readers: 2 }) } {
+                init_db()?
+                provide { BlapleApp } {
+                    let outcome: Result<(), str> = scope {
+                        let monitors = fork { monitor_loop() }
+                        let retention = fork { retention_loop(data_dir) }
+                        let res: Result<(), str> = run_server(port)
+                        std.tasks.Task.cancel(move monitors)
+                        std.tasks.Task.cancel(move retention)
+                        res
+                    }
+                    match outcome {
+                        .Ok(()) => {
+                            std.sys.Stdio.eprintln("blaple stopped cleanly")
+                            0u8
+                        },
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("error: $msg")
+                            1u8
+                        },
+                    }
+                }
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                1u8
+            }
+        }
+        code
+    }
+}
+
+// --- end-to-end tests over the loopback app ---
+
+priv fn test_app_setup() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    init_db()?
+    let uid: i64 = register_user("ops@acme.io", "longpassword", "Acme", "acme")?
+    let org: i64 = first_org(uid)? ?? fail sql.Error.NotFound {}
+    create_ingest_key(org, "default")?
+}
+
+test "otlp traces ingest end to end over loopback http" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlapleApp } {
+        std.sys.Clock.sleep(std.time.seconds(1000))
+        let key: str = test_app_setup()?
+
+        // Hand-encode a minimal OTLP ExportTraceServiceRequest.
+        let w: proto.Writer = proto.Writer.new()
+        let rs: u64 = w.begin_message(1u32)
+        let res: u64 = w.begin_message(1u32)
+        let kv: u64 = w.begin_message(1u32)
+        w.string(1u32, "service.name")
+        let av: u64 = w.begin_message(2u32)
+        w.string(1u32, "shop")
+        w.end_message(2u32, av)
+        w.end_message(1u32, kv)
+        w.end_message(1u32, res)
+        let ss: u64 = w.begin_message(2u32)
+        let sp: u64 = w.begin_message(2u32)
+        let tid: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        w.bytes(1u32, tid.view_of())
+        let sid: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        w.bytes(2u32, sid.view_of())
+        w.string(5u32, "GET /checkout")
+        w.enum_i32(6u32, 2i32)
+        w.fixed64(7u32, 1_000_000_000u64)
+        w.fixed64(8u32, 1_200_000_000u64)
+        w.end_message(2u32, sp)
+        w.end_message(2u32, ss)
+        w.end_message(1u32, rs)
+        let wire: Vec<u8> = proto.Writer.finish(move w)
+
+        let req: http.TestReq = http.TestReq.post("/v1/traces")
+            .bearer(key)
+            .header("content-type", "application/x-protobuf")
+            .body_bytes(wire.view_of())
+        let reply: http.TestRes = http.call_req(req)
+        assert reply.status == 200
+
+        let n: i64 = sql"SELECT count(*) FROM spans WHERE service = 'shop'".scalar<i64>()?
+        assert n == 1
+
+        // Wrong key is refused.
+        let one: Vec<u8> = [1u8]
+        let bad: http.TestReq = http.TestReq.post("/v1/traces")
+            .bearer("blaple_ik_wrong")
+            .header("content-type", "application/x-protobuf")
+            .body_bytes(one.view_of())
+        assert http.call_req(bad).status == 401
+    }
+}
+
+test "health, login flow and dashboard pages respond" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlapleApp } {
+        std.sys.Clock.sleep(std.time.seconds(1000))
+        let _ = test_app_setup()?
+
+        assert http.call(.Get, "/health").status == 200
+        // Anonymous dashboard hit redirects to login.
+        assert http.call(.Get, "/app").status == 303
+
+        let login: http.TestReq = http.TestReq.post("/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("email=ops%40acme.io&password=longpassword")
+        let reply: http.TestRes = http.call_req(login)
+        assert reply.status == 303
+        let cookie: str = (reply.header("set-cookie") ?? fail std.NotFound {}).to_owned()
+        assert cookie.contains("blaple_session=")
+        let token: str = http.Cookie.get(cookie, SESSION_COOKIE) ?? fail std.NotFound {}
+
+        let page_req: http.TestReq = http.TestReq.get("/app")
+            .header("cookie", "blaple_session=$token")
+        let page_res: http.TestRes = http.call_req(page_req)
+        assert page_res.status == 200
+        assert page_res.body_text()?.contains("Overview")
+    }
+}

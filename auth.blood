@@ -1,0 +1,185 @@
+/// Accounts, sessions and ingest keys.
+///
+/// Passwords are hashed with salted, iterated BLAKE3 (Blood's crypto is
+/// unaudited; Blaple is a self-hosted tool, not a public identity provider).
+/// Session and ingest-key tokens are 32 random bytes; only their BLAKE3 hash
+/// is stored.
+namespace blaple
+
+pub const SESSION_COOKIE: str = "blaple_session"
+pub const SESSION_TTL_NS: i64 = 30i64 * 24 * 3600 * 1_000_000_000
+pub const KEY_PREFIX: str = "blaple_ik_"
+
+const PW_ITERATIONS: u64 = 50_000
+
+/// Iterated BLAKE3 of `salt_hex || password`.
+pub fn hash_password(salt_hex: str, password: str) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(salt_hex).view_of())
+    h.update(std.bytes.of_str(password).view_of())
+    let digest: [u8; 32] = h.finish()
+    loop (i: u64 = 0) {
+        if i >= PW_ITERATIONS { break }
+        digest = std.hash.blake3(digest)
+        continue(i + 1)
+    }
+    to_hex(digest)
+}
+
+/// Constant-ish time compare of two short hex strings.
+pub fn eq_hash(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0
+}
+
+/// 32 random bytes as lowercase hex.
+pub fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    to_hex(std.sys.Random.bytes(32)?.view_of())
+}
+
+/// BLAKE3 hex of a token string, for storage and lookup.
+pub fn token_hash(token: str) -> str {
+    to_hex(std.hash.blake3(std.bytes.of_str(token).view_of()))
+}
+
+@derive(sql.Row, Copy)
+pub struct SessionRow {
+    pub user_id: i64,
+    pub org_id: i64,
+    pub expires_ns: i64,
+}
+
+/// Creates a session and returns the raw cookie token.
+pub fn create_session(user_id: i64, org_id: i64)
+    -> str
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, std.os.Errno }
+{
+    let token: str = random_token()?
+    let th: str = token_hash(token)
+    let exp: i64 = now_ns() + SESSION_TTL_NS
+    let _ = sql"INSERT INTO sessions(token_hash, user_id, org_id, expires_ns) VALUES($th, $user_id, $org_id, $exp)".exec()?
+    token
+}
+
+/// Looks up a live session by raw cookie token.
+pub fn find_session(token: str)
+    -> Option<SessionRow>
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let th: str = token_hash(token)
+    let now: i64 = now_ns()
+    sql"SELECT user_id, org_id, expires_ns FROM sessions WHERE token_hash = $th AND expires_ns > $now".query_opt<SessionRow>()?
+}
+
+pub fn delete_session(token: str) needs { sql.Db } fails { sql.Error } {
+    let th: str = token_hash(token)
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $th".exec()?
+}
+
+/// Switches the active org of a session after checking membership.
+pub fn switch_session_org(token: str, org_id: i64)
+    -> bool
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let .Some(sess) = find_session(token)? else { return false }
+    let member: i64 = sql"SELECT count(*) FROM memberships WHERE user_id = ${sess.user_id} AND org_id = $org_id".scalar<i64>()?
+    if member == 0 { return false }
+    let th: str = token_hash(token)
+    let _ = sql"UPDATE sessions SET org_id = $org_id WHERE token_hash = $th".exec()?
+    true
+}
+
+/// Creates an ingest key for an org; returns the full raw key shown once.
+pub fn create_ingest_key(org_id: i64, name: str)
+    -> str
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, std.os.Errno }
+{
+    let token: str = random_token()?
+    let full: str = "$KEY_PREFIX$token"
+    let kh: str = token_hash(full)
+    let prefix: str = full[0..18].clone()
+    let now: i64 = now_ns()
+    let _ = sql"INSERT INTO ingest_keys(org_id, name, prefix, key_hash, created_ns) VALUES($org_id, $name, $prefix, $kh, $now)".exec()?
+    full
+}
+
+/// Resolves a raw ingest key to its org id.
+pub fn find_ingest_org(key: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if !key.starts_with(KEY_PREFIX) { return .None }
+    let kh: str = token_hash(key)
+    sql"SELECT org_id FROM ingest_keys WHERE key_hash = $kh".scalar_opt<i64>()?
+}
+
+/// Registers the first (or another) user with their own org inside one transaction.
+pub fn register_user(email: str, password: str, org_name: str, org_slug: str)
+    -> i64
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, std.os.Errno }
+{
+    let salt: str = random_token()?
+    let ph: str = hash_password(salt, password)
+    let now: i64 = now_ns()
+    sql.tx_write({ mut tx =>
+        let user_id: i64 = tx.scalar<i64>(sql"INSERT INTO users(email, pw_salt, pw_hash, created_ns) VALUES($email, $salt, $ph, $now) RETURNING id")?
+        let org_id: i64 = tx.scalar<i64>(sql"INSERT INTO orgs(slug, name, created_ns) VALUES($org_slug, $org_name, $now) RETURNING id")?
+        let _ = tx.exec(sql"INSERT INTO memberships(user_id, org_id, role) VALUES($user_id, $org_id, 'admin')")?
+        user_id
+    })?
+}
+
+@derive(sql.Row)
+pub struct UserRow {
+    pub id: i64,
+    pub email: str,
+    pub pw_salt: str,
+    pub pw_hash: str,
+}
+
+/// Verifies credentials; returns the user id on success.
+pub fn verify_login(email: str, password: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let .Some(u) = sql"SELECT id, email, pw_salt, pw_hash FROM users WHERE email = $email".query_opt<UserRow>()? else {
+        return .None
+    }
+    if eq_hash(u.pw_hash, hash_password(u.pw_salt, password)) { .Some(u.id) } else { .None }
+}
+
+/// First org the user belongs to, if any.
+pub fn first_org(user_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT org_id FROM memberships WHERE user_id = $user_id ORDER BY org_id LIMIT 1".scalar_opt<i64>()?
+}
+
+test "password hashing round-trips and rejects wrong password" {
+    let salt: str = "00ff"
+    let h: str = hash_password(salt, "hunter2")
+    assert eq_hash(h, hash_password(salt, "hunter2"))
+    assert !eq_hash(h, hash_password(salt, "hunter3"))
+    assert !eq_hash(h, hash_password("11ff", "hunter2"))
+}
+
+test "register, login, sessions and ingest keys work end to end" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_db()?
+        let uid: i64 = register_user("a@b.c", "pw12345678", "Acme", "acme")?
+        assert verify_login("a@b.c", "pw12345678")? == .Some(uid)
+        assert verify_login("a@b.c", "nope")? is .None
+        let org: i64 = first_org(uid)? ?? -1
+        assert org > 0
+        let token: str = create_session(uid, org)?
+        let sess: SessionRow = find_session(token)? ?? fail std.NotFound {}
+        assert sess.user_id == uid
+        delete_session(token)?
+        assert find_session(token)? is .None
+        let key: str = create_ingest_key(org, "default")?
+        assert key.starts_with(KEY_PREFIX)
+        assert find_ingest_org(key)? == .Some(org)
+        assert find_ingest_org("blaple_ik_bogus")? is .None
+    }
+}

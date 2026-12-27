@@ -1,0 +1,147 @@
+/// Log archives and retention.
+///
+/// Logs older than an org's `retention_days` are exported to gzipped NDJSON
+/// files under `<data_dir>/archives/org_<id>/` and then deleted from the hot
+/// store. Spans and metric points past retention are pruned in place.
+namespace blaple
+
+pub const ARCHIVE_BATCH: i64 = 50_000
+
+@derive(std.Json)
+priv struct ArchivedLog {
+    ts: str,
+    ts_ns: i64,
+    severity: i64,
+    severity_text: str,
+    service: str,
+    env: str,
+    body: str,
+    trace_id: str,
+    span_id: str,
+    attrs: str,
+}
+
+@derive(sql.Row)
+priv struct FullLogRow {
+    id: i64,
+    ts_ns: i64,
+    severity: i64,
+    severity_text: str,
+    service: str,
+    env: str,
+    body: str,
+    trace_id: str,
+    span_id: str,
+    attrs: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct OrgRetention {
+    id: i64,
+    retention_days: i64,
+}
+
+/// Archives expired logs for one org. Returns rows archived.
+pub fn archive_org_logs(data_dir: str, org_id: i64, cutoff_ns: i64)
+    -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let rows: Vec<FullLogRow> = sql"SELECT id, ts_ns, severity, severity_text, service, env, body, trace_id, span_id, attrs FROM logs WHERE org_id = $org_id AND ts_ns < $cutoff_ns ORDER BY ts_ns LIMIT ${ARCHIVE_BATCH}".query_as<FullLogRow>()?
+    if rows.len() == 0 { return 0 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 256)
+    let first_ns: i64 = 0
+    let last_ns: i64 = 0
+    let max_id: i64 = 0
+    for r in rows {
+        if first_ns == 0 { first_ns = r.ts_ns }
+        last_ns = r.ts_ns
+        if r.id > max_id { max_id = r.id }
+        let line: ArchivedLog = ArchivedLog {
+            ts: fmt_ns(r.ts_ns),
+            ts_ns: r.ts_ns,
+            severity: r.severity,
+            severity_text: r.severity_text.clone(),
+            service: r.service.clone(),
+            env: r.env.clone(),
+            body: r.body.clone(),
+            trace_id: r.trace_id.clone(),
+            span_id: r.span_id.clone(),
+            attrs: r.attrs.clone(),
+        }
+        out.push_str(std.json.encode(line))
+        out.push_str("\n")
+    }
+    let packed: Vec<u8> = std.compress.gzip.compress(out.view_of())
+    let bytes_len: i64 = packed.len().to_i64()
+
+    let dir: str = std.path.join(std.path.join(data_dir, "archives"), "org_$org_id")
+    std.sys.Fs.make_dir_all(dir)?
+    let stamp: str = fmt_ns(first_ns).replace(":", "").replace("-", "")
+    let fname: str = "logs-$stamp-$max_id.ndjson.gz"
+    let path: str = std.path.join(dir, fname)
+    std.sys.Fs.write(path, packed)?
+
+    let n: i64 = rows.len().to_i64()
+    let created: i64 = now_ns()
+    let _ = sql"INSERT INTO archives(org_id, path, from_ns, to_ns, rows, bytes, created_ns) VALUES($org_id, $path, $first_ns, $last_ns, $n, $bytes_len, $created)".exec()?
+    let _ = sql"DELETE FROM logs WHERE org_id = $org_id AND ts_ns < $cutoff_ns AND id <= $max_id".exec()?
+    n
+}
+
+/// One pass over every org: archive expired logs, prune expired spans,
+/// metric points, old monitor checks and dead sessions. Returns logs archived.
+pub fn run_retention(data_dir: str)
+    -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let orgs: Vec<OrgRetention> = sql"SELECT id, retention_days FROM orgs".query_as<OrgRetention>()?
+    let now: i64 = now_ns()
+    let total: i64 = 0
+    for o in orgs {
+        let days: i64 = std.num.clamp<i64>(o.retention_days, 1, 3650)
+        let cutoff: i64 = now - days * 86_400_000_000_000
+        total += archive_org_logs(data_dir, o.id, cutoff)?
+        let oid: i64 = o.id
+        let _ = sql"DELETE FROM spans WHERE org_id = $oid AND start_ns < $cutoff".exec()?
+        let _ = sql"DELETE FROM metric_points WHERE org_id = $oid AND ts_ns < $cutoff".exec()?
+    }
+    let check_cutoff: i64 = now - 30 * 86_400_000_000_000
+    let _ = sql"DELETE FROM monitor_checks WHERE ts_ns < $check_cutoff".exec()?
+    let _ = sql"DELETE FROM sessions WHERE expires_ns < $now".exec()?
+    total
+}
+
+test "expired logs are archived to a gzipped ndjson file and pruned" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        init_db()?
+        std.sys.Clock.sleep(std.time.seconds(1_000_000))
+        let now: i64 = now_ns()
+        let _ = sql"INSERT INTO orgs(id, slug, name, retention_days, created_ns) VALUES(1, 'acme', 'Acme', 7, $now)".exec()?
+        let old_ts: i64 = now - 10 * 86_400_000_000_000
+        let batches: Vec<LogsBatch> = [LogsBatch {
+            resource: [Kv { k: "service.name", v: "api" }],
+            records: [
+                LogRec { time_ns: old_ts.to_u64(), severity: 9, body: "old line" },
+                LogRec { time_ns: (now - 1000).to_u64(), severity: 9, body: "fresh line" },
+            ],
+        }]
+        let _ = store_logs(1, batches.view_of())?
+        let archived: i64 = run_retention("/data")?
+        assert archived == 1
+        assert sql"SELECT count(*) FROM logs WHERE org_id = 1".scalar<i64>()? == 1
+        let arch: Vec<ArchiveRow> = list_archives(1)?
+        assert arch.len() == 1
+        let a = arch.get_view(0) ?? fail std.NotFound {}
+        assert a.rows == 1
+        let packed: Vec<u8> = std.sys.Fs.read(a.path)?
+        let plain: Vec<u8> = std.compress.gzip.decompress(packed.view_of(), 1_000_000)?
+        let text: str = std.text.from_utf8(plain)?
+        assert text.contains("old line")
+        assert !text.contains("fresh line")
+        // Second pass archives nothing new.
+        assert run_retention("/data")? == 0
+    }
+}
