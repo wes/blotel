@@ -1,12 +1,81 @@
 /// The public landing page, served at `/` to signed-out visitors.
 namespace blotel
 
+/// The hero graphic: telemetry flowing like blood through vessels into one
+/// beating binary, out to SQLite. Inline SVG, SMIL motion paths, no JS.
+pub const HERO_ART: str = r###"<svg viewBox="0 0 1200 420" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Traces, logs and metrics flowing like blood into one Blotel binary and out to SQLite">
+<defs>
+<path id="v1" d="M -20,84 C 220,84 410,134 596,206"/>
+<path id="v2" d="M -20,216 C 250,186 410,236 596,210"/>
+<path id="v3" d="M -20,340 C 220,340 410,288 596,214"/>
+<path id="v4" d="M 150,22 C 320,96 470,152 598,202"/>
+<path id="v5" d="M 150,398 C 320,324 470,268 598,218"/>
+<path id="v6" d="M 604,210 C 740,210 850,210 988,210"/>
+<radialGradient id="glow">
+<stop offset="0%" stop-color="#dc1f3a" stop-opacity=".5"/>
+<stop offset="100%" stop-color="#dc1f3a" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<g fill="none" stroke-linecap="round">
+<g stroke="#2b0c11" stroke-width="7">
+<use href="#v1"/><use href="#v2"/><use href="#v3"/><use href="#v4"/><use href="#v5"/><use href="#v6"/>
+</g>
+<g stroke="#581420" stroke-width="2">
+<use href="#v1"/><use href="#v2"/><use href="#v3"/><use href="#v4"/><use href="#v5"/><use href="#v6"/>
+</g>
+</g>
+<text x="158" y="62" class="hlbl">TRACES</text>
+<text x="158" y="242" class="hlbl">LOGS</text>
+<text x="158" y="316" class="hlbl">METRICS</text>
+<rect x="992" y="182" width="56" height="56" fill="#111111" stroke="#2a2a2a"/>
+<rect x="1000" y="196" width="40" height="3" fill="#3a3a3a"/>
+<rect x="1000" y="208" width="40" height="3" fill="#3a3a3a"/>
+<rect x="1000" y="220" width="40" height="3" fill="#3a3a3a"/>
+<text x="1020" y="262" text-anchor="middle" class="hlbl">SQLITE</text>
+<circle cx="600" cy="210" r="52" fill="url(#glow)"/>
+<circle cx="600" cy="210" r="22" fill="#dc1f3a">
+<animate attributeName="r" values="21;24;21" dur="1.6s" repeatCount="indefinite"/>
+</circle>
+<circle cx="600" cy="210" r="9" fill="#7e0f22">
+<animate attributeName="r" values="8;10;8" dur="1.6s" repeatCount="indefinite"/>
+</circle>
+<circle class="hripple" cx="600" cy="210" fill="none" stroke="#dc1f3a" stroke-width="1.5">
+<animate attributeName="r" values="26;68" dur="2.4s" repeatCount="indefinite"/>
+<animate attributeName="opacity" values=".55;0" dur="2.4s" repeatCount="indefinite"/>
+</circle>
+<text x="600" y="272" text-anchor="middle" class="hlbl">ONE BINARY</text>
+<g class="hparticles">
+<circle r="3" fill="#dc1f3a"><animateMotion dur="5.2s" begin="0s" repeatCount="indefinite"><mpath href="#v1"/></animateMotion></circle>
+<circle r="2.2" fill="#ff4258"><animateMotion dur="5.2s" begin="-1.8s" repeatCount="indefinite"><mpath href="#v1"/></animateMotion></circle>
+<circle r="2.6" fill="#ff93ae"><animateMotion dur="5.2s" begin="-3.5s" repeatCount="indefinite"><mpath href="#v1"/></animateMotion></circle>
+<circle r="3" fill="#ff4258"><animateMotion dur="4.6s" begin="-0.7s" repeatCount="indefinite"><mpath href="#v2"/></animateMotion></circle>
+<circle r="2.4" fill="#dc1f3a"><animateMotion dur="4.6s" begin="-2.3s" repeatCount="indefinite"><mpath href="#v2"/></animateMotion></circle>
+<circle r="2" fill="#ff93ae"><animateMotion dur="4.6s" begin="-3.8s" repeatCount="indefinite"><mpath href="#v2"/></animateMotion></circle>
+<circle r="3" fill="#dc1f3a"><animateMotion dur="5.6s" begin="-1.2s" repeatCount="indefinite"><mpath href="#v3"/></animateMotion></circle>
+<circle r="2.2" fill="#ff4258"><animateMotion dur="5.6s" begin="-3s" repeatCount="indefinite"><mpath href="#v3"/></animateMotion></circle>
+<circle r="2.6" fill="#ff93ae"><animateMotion dur="5.6s" begin="-4.7s" repeatCount="indefinite"><mpath href="#v3"/></animateMotion></circle>
+<circle r="2.4" fill="#dc1f3a"><animateMotion dur="6.4s" begin="-0.4s" repeatCount="indefinite"><mpath href="#v4"/></animateMotion></circle>
+<circle r="2" fill="#ff4258"><animateMotion dur="6.4s" begin="-3.4s" repeatCount="indefinite"><mpath href="#v4"/></animateMotion></circle>
+<circle r="2.4" fill="#ff4258"><animateMotion dur="6.1s" begin="-1.6s" repeatCount="indefinite"><mpath href="#v5"/></animateMotion></circle>
+<circle r="2" fill="#dc1f3a"><animateMotion dur="6.1s" begin="-4.2s" repeatCount="indefinite"><mpath href="#v5"/></animateMotion></circle>
+<circle r="2.6" fill="#8a1626"><animateMotion dur="6.8s" begin="-0.9s" repeatCount="indefinite"><mpath href="#v6"/></animateMotion></circle>
+<circle r="2.2" fill="#8a1626"><animateMotion dur="6.8s" begin="-3.2s" repeatCount="indefinite"><mpath href="#v6"/></animateMotion></circle>
+<circle r="2.4" fill="#8a1626"><animateMotion dur="6.8s" begin="-5.4s" repeatCount="indefinite"><mpath href="#v6"/></animateMotion></circle>
+</g>
+</svg>"###
+
 pub const MARKET_STYLE: str = r###"
 .mk main { max-width: 1040px; }
-.mk-hero { padding: 64px 0 44px; }
+.mk-hero { padding: 28px 0 52px; }
+.hero-art { background: #0d0d0d; border: 1px solid var(--border); margin: 0 0 34px; }
+.hero-art svg { width: 100%; height: clamp(180px, 30vw, 350px); display: block; }
+.hlbl { font-family: var(--mono); font-size: 15px; letter-spacing: 0.12em; fill: #686868; }
+@media (prefers-reduced-motion: reduce) {
+  .hparticles, .hripple { display: none; }
+}
 .kicker { color: var(--kick); font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; }
 .mk-hero h1 { font-family: var(--wordmark); font-weight: 400; text-transform: uppercase;
-  font-size: clamp(40px, 9vw, 84px); line-height: 1.04; letter-spacing: 0.02em; margin: 10px 0 18px; }
+  font-size: clamp(44px, 9.5vw, 96px); line-height: 1.04; letter-spacing: 0.02em; margin: 10px 0 18px; }
 .mk-hero h1 em { color: var(--accent); font-style: normal; }
 .mk-sub { color: var(--muted); max-width: 660px; font-size: 15px; }
 .mk-cta { display: flex; gap: 10px; margin-top: 26px; flex-wrap: wrap; }
@@ -97,6 +166,9 @@ pub fn page_marketing(can_setup: bool) -> http.Response {
     b.open("main", [])
 
     b.open("div", [("class", "mk-hero")])
+    b.open("div", [("class", "hero-art")])
+    b.raw_trusted(HERO_ART.clone())
+    b.close("div")
     b.element("div", [("class", "kicker")], "Open-source observability · Apache-2.0")
     b.open("h1", [])
     b.text("Your telemetry. ")
