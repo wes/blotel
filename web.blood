@@ -493,14 +493,20 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
             if !name.is_empty() {
                 let now: i64 = now_ns()
                 let slug: str = slugify(name)
+                let uid: i64 = v.user_id
+                // INSERT ... RETURNING must run on the writer connection: a
+                // bare `.scalar()` is query-shaped and lands on a read-only
+                // pooled reader.
                 let created: Option<i64> = try {
-                    .Some(sql"INSERT INTO orgs(slug, name, created_ns) VALUES($slug, $name, $now) RETURNING id".scalar<i64>()?)
+                    .Some(sql.tx_write({ mut tx =>
+                        let org_id: i64 = tx.scalar<i64>(sql"INSERT INTO orgs(slug, name, created_ns) VALUES($slug, $name, $now) RETURNING id")?
+                        let _ = tx.exec(sql"INSERT INTO memberships(user_id, org_id, role) VALUES($uid, $org_id, 'admin')")?
+                        org_id
+                    })?)
                 } catch {
                     _ => .None,
                 }
                 if created is .Some(org_id) {
-                    let uid: i64 = v.user_id
-                    let _ = sql"INSERT INTO memberships(user_id, org_id, role) VALUES($uid, $org_id, 'admin')".exec()?
                     if session_cookie(req) is .Some(token) {
                         let _ = switch_session_org(token, org_id)?
                     }
