@@ -87,6 +87,10 @@ pub fn main() -> u8 {
         let code: u8 = try {
             provide { sql.sqlite.Open(db_path, .{ readers: 2 }) } {
                 init_db()?
+                // A hosted instance is handed a one-time claim token by the
+                // control plane; empty (the self-host default) keeps the
+                // open first-visitor /setup.
+                set_setting("setup_token", env_str("BLOTEL_SETUP_TOKEN", ""))?
                 provide { BlotelApp } {
                     let outcome: Result<(), str> = scope {
                         let monitors = fork { monitor_loop() }
@@ -208,5 +212,30 @@ test "health, login flow and dashboard pages respond" {
         let mk_res: http.TestRes = http.call_req(http.TestReq.get("/"))
         assert mk_res.status == 303
         assert (mk_res.header("location") ?? "") == "/login"
+    }
+}
+
+test "setup honors a claim token when one is configured" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+        std.sys.Clock.sleep(std.time.seconds(1000))
+        init_db()?
+        set_setting("setup_token", "claim-abc123")?
+
+        // Without (or with a wrong) token, setup is refused.
+        assert http.call(.Get, "/setup").status == 403
+        assert http.call(.Get, "/setup?token=wrong").status == 403
+        let no_tok: http.TestReq = http.TestReq.post("/setup")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("email=a%40b.c&password=longpassword&org=Acme")
+        assert http.call_req(no_tok).status == 403
+
+        // The claim link works and carries the token through the form.
+        let page: http.TestRes = http.call_req(http.TestReq.get("/setup?token=claim-abc123"))
+        assert page.status == 200
+        assert page.body_text()?.contains("claim-abc123")
+        let claim: http.TestReq = http.TestReq.post("/setup")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("email=a%40b.c&password=longpassword&org=Acme&token=claim-abc123")
+        assert http.call_req(claim).status == 303
     }
 }

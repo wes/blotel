@@ -100,7 +100,7 @@ priv fn login_form(error: str) -> http.Response {
     bare_page("Sign in", b.finish())
 }
 
-priv fn setup_form(error: str) -> http.Response {
+priv fn setup_form(error: str, claim_token: str) -> http.Response {
     let b: html.Buffer = html.Buffer.with_capacity(2048)
     b.open("div", [("class", "auth")])
     b.element("h1", [], "Welcome to blotel")
@@ -109,6 +109,9 @@ priv fn setup_form(error: str) -> http.Response {
         b.element("div", [("class", "err-box")], error)
     }
     b.open("form", [("method", "post"), ("action", "/setup")])
+    if !claim_token.is_empty() {
+        b.void_element("input", [("type", "hidden"), ("name", "token"), ("value", claim_token.clone())])
+    }
     b.element("label", [], "Organization name")
     b.void_element("input", [("name", "org"), ("required", ""), ("placeholder", "Acme Inc")])
     b.element("label", [], "Email")
@@ -355,24 +358,34 @@ priv fn dispatch(mut req: http.Request)
         // GET /setup
         1u32 => {
             if has_users()? { return redirect("/login") }
-            setup_form("")
+            let required: str = get_setting("setup_token")?
+            let provided: str = query_get(req, "token")
+            if !required.is_empty() && !eq_hash(provided, required) {
+                return http.Response.text(403, move "This instance is claimed with a link from your provider; open the claim link from your dashboard.")
+            }
+            setup_form("", provided)
         },
         // POST /setup
         2u32 => {
             if has_users()? { return redirect("/login") }
             let pairs: Vec<(str, str)> = parse_form(req)
+            let required: str = get_setting("setup_token")?
+            let provided: str = form_get(pairs.view_of(), "token")
+            if !required.is_empty() && !eq_hash(provided, required) {
+                return http.Response.text(403, move "This instance is claimed with a link from your provider; open the claim link from your dashboard.")
+            }
             let email: str = form_get(pairs.view_of(), "email")
             let password: str = form_get(pairs.view_of(), "password")
             let org: str = form_get(pairs.view_of(), "org")
             if email.is_empty() || password.len() < 10 || org.is_empty() {
-                return setup_form("Fill in every field; the password needs 10+ characters.")
+                return setup_form("Fill in every field; the password needs 10+ characters.", provided)
             }
             let uid: i64 = register_user(email, password, org, slugify(org)) catch {
-                _ => return setup_form("Could not create the account."),
+                _ => return setup_form("Could not create the account.", provided),
             }
-            let org_id: i64 = first_org(uid)? ?? return setup_form("Could not create the organization.")
+            let org_id: i64 = first_org(uid)? ?? return setup_form("Could not create the organization.", provided)
             let token: str = create_session(uid, org_id) catch {
-                _ => return setup_form("Could not start a session."),
+                _ => return setup_form("Could not start a session.", provided),
             }
             set_session_cookie(redirect("/app"), token)
         },
