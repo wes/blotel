@@ -350,7 +350,7 @@ priv fn dispatch(mut req: http.Request)
         // GET /
         0u32 => {
             if viewer_of(req)? is .Some(_) { return redirect("/app") }
-            page_marketing(!has_users()?)
+            if has_users()? { redirect("/login") } else { redirect("/setup") }
         },
         // GET /setup
         1u32 => {

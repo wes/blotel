@@ -118,8 +118,9 @@ blood check && blood lint
 - SQLite on one machine: comfortable for small-team telemetry volumes, not a
   ClickHouse replacement.
 
-## License and pricing
+## License
 
-Blotel is [Apache-2.0](LICENSE): genuinely open source, self-host
-everything free forever. A hosted cloud (Starter/Pro/Dedicated) is planned;
-see [PRICING.md](PRICING.md).
+Blotel is [Apache-2.0](LICENSE): genuinely open source, self-host everything
+free forever — all features, no caps, no feature gates. A hosted cloud is
+planned at [blotel.dev](https://blotel.dev); its marketing site and control
+plane live in a separate repository, not in this one.
