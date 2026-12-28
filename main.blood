@@ -201,5 +201,7 @@ test "health, login flow and dashboard pages respond" {
         let page_res: http.TestRes = http.call_req(page_req)
         assert page_res.status == 200
         assert page_res.body_text()?.contains("Overview")
+        // Regression: the stylesheet must be inside a real <style> tag, not bare text.
+        assert page_res.body_text()?.contains("<style>")
     }
 }

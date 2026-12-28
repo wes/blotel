@@ -89,12 +89,10 @@ pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -
     b.doctype()
     b.open("html", [("lang", "en")])
     b.open("head", [])
-    b.element("meta", [("charset", "utf-8")], "")
-    b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
     b.element("title", [], "$title · Blotel")
-    b.open("style", [])
-    b.raw_trusted(STYLE)
-    b.close("style")
+    b.style(html.Css.raw_trusted(STYLE.clone()))
     b.close("head")
     b.open("body", [])
     b.open("div", [("class", "top")])
@@ -128,12 +126,10 @@ pub fn bare_page(title: str, body: html.Html) -> http.Response {
     b.doctype()
     b.open("html", [("lang", "en")])
     b.open("head", [])
-    b.element("meta", [("charset", "utf-8")], "")
-    b.element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")], "")
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
     b.element("title", [], "$title · Blotel")
-    b.open("style", [])
-    b.raw_trusted(STYLE)
-    b.close("style")
+    b.style(html.Css.raw_trusted(STYLE.clone()))
     b.close("head")
     b.open("body", [])
     b.html(body)
@@ -192,3 +188,4 @@ test "ms formats nanoseconds" {
     assert ms(12_345_678) == "12.3ms"
     assert ms(0) == "0.0ms"
 }
+
