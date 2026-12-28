@@ -27,9 +27,9 @@ pub const HERO_ART: str = r###"<svg viewBox="0 0 1600 420" preserveAspectRatio="
 <g stroke="#1f0a0d" stroke-width="4"><use href="#v7"/></g>
 <g stroke="#3a0f16" stroke-width="1.5"><use href="#v7"/></g>
 </g>
-<text x="358" y="108" class="hlbl">TRACES</text>
-<text x="358" y="242" class="hlbl">LOGS</text>
-<text x="358" y="316" class="hlbl">METRICS</text>
+<text x="400" y="108" class="hlbl">TRACES</text>
+<text x="400" y="242" class="hlbl">LOGS</text>
+<text x="400" y="316" class="hlbl">METRICS</text>
 <rect x="1184" y="182" width="56" height="56" fill="#111111" stroke="#2a2a2a"/>
 <rect x="1192" y="196" width="40" height="3" fill="#3a3a3a"/>
 <rect x="1192" y="208" width="40" height="3" fill="#3a3a3a"/>
@@ -70,12 +70,14 @@ pub const HERO_ART: str = r###"<svg viewBox="0 0 1600 420" preserveAspectRatio="
 </svg>"###
 
 pub const MARKET_STYLE: str = r###"
-.mk main { max-width: 1040px; }
+.mk main { max-width: 1040px; padding-top: 0; }
 .mk { overflow-x: hidden; }
+.mk .top { position: absolute; top: 0; left: 0; right: 0; z-index: 2; border-bottom: 0;
+  background: linear-gradient(180deg, rgba(10,10,10,0.9) 0%, rgba(10,10,10,0) 100%); }
 .mk-hero { padding: 0 0 52px; }
-.hero-art { background: #0d0d0d; border: 1px solid var(--border); border-left: 0; border-right: 0;
+.hero-art { background: #0d0d0d; border-bottom: 1px solid var(--border);
   width: 100vw; margin: 0 calc(50% - 50vw) 36px; }
-.hero-art svg { width: 100%; height: clamp(180px, 30vw, 420px); display: block; }
+.hero-art svg { width: 100%; height: clamp(200px, 34vw, 460px); display: block; }
 .hlbl { font-family: var(--mono); font-size: 15px; letter-spacing: 0.12em; fill: #686868; }
 @media (prefers-reduced-motion: reduce) {
   .hparticles, .hripple { display: none; }
@@ -115,8 +117,12 @@ footer.mk-f { border-top: 1px solid var(--border); padding: 26px 0 48px; margin-
   color: var(--faint); font-size: 12px; display: flex; gap: 18px; flex-wrap: wrap; }
 footer.mk-f a { color: var(--muted); }
 @media (max-width: 760px) {
-  .mk-hero { padding: 36px 0 28px; }
+  .mk-hero { padding: 0 0 28px; }
   .mk-cta .btn { flex: 1 1 auto; text-align: center; }
+  .mk .top { flex-wrap: nowrap; padding: 10px 14px; gap: 10px; }
+  .mk .top nav { order: 0; flex: 1 1 auto; overflow-x: auto; }
+  .mk .top nav a { font-size: 11px; }
+  .hero-art svg { height: 230px; }
 }
 "###
 
