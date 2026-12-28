@@ -349,8 +349,8 @@ priv fn dispatch(mut req: http.Request)
     match req.route_id() {
         // GET /
         0u32 => {
-            if !has_users()? { return redirect("/setup") }
-            if viewer_of(req)? is .Some(_) { redirect("/app") } else { redirect("/login") }
+            if viewer_of(req)? is .Some(_) { return redirect("/app") }
+            page_marketing(!has_users()?)
         },
         // GET /setup
         1u32 => {

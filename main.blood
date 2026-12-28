@@ -203,5 +203,12 @@ test "health, login flow and dashboard pages respond" {
         assert page_res.body_text()?.contains("Overview")
         // Regression: the stylesheet must be inside a real <style> tag, not bare text.
         assert page_res.body_text()?.contains("<style>")
+
+        // The signed-out root serves the marketing page.
+        let mk_res: http.TestRes = http.call_req(http.TestReq.get("/"))
+        assert mk_res.status == 200
+        assert mk_res.body_text()?.contains("One binary.")
+        assert mk_res.body_text()?.contains("Pricing")
+        assert mk_res.body_text()?.contains("<style>")
     }
 }

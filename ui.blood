@@ -80,6 +80,24 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 .svcgrid td a { font-weight: 600; }
 .svcgrid td a:hover { color: var(--kick); }
 .pct { color: var(--muted); }
+@media (max-width: 760px) {
+  .top { flex-wrap: wrap; padding: 10px 14px; gap: 8px 14px; }
+  .top nav { order: 3; flex: 1 1 100%; overflow-x: auto; white-space: nowrap;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .top nav::-webkit-scrollbar { display: none; }
+  .top nav a { flex: 0 0 auto; }
+  .top .who { display: none; }
+  main { padding: 14px; }
+  h1 { font-size: 17px; }
+  table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  th, td { padding: 7px 10px; }
+  .cards { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+  .card { padding: 10px 12px; }
+  .card .v { font-size: 20px; }
+  .wrow { grid-template-columns: 110px 1fr; gap: 6px; }
+  .auth { margin: 5vh auto; padding: 20px; max-width: 100%; }
+  form.inline input, form.inline select { flex: 1 1 130px; min-width: 0; }
+}
 "###
 
 /// HTML-escapes text.

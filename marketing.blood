@@ -1,0 +1,192 @@
+/// The public landing page, served at `/` to signed-out visitors.
+namespace blotel
+
+pub const MARKET_STYLE: str = r###"
+.mk main { max-width: 1040px; }
+.mk-hero { padding: 64px 0 44px; }
+.kicker { color: var(--kick); font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; }
+.mk-hero h1 { font-family: var(--wordmark); font-weight: 400; text-transform: uppercase;
+  font-size: clamp(40px, 9vw, 84px); line-height: 1.04; letter-spacing: 0.02em; margin: 10px 0 18px; }
+.mk-hero h1 em { color: var(--accent); font-style: normal; }
+.mk-sub { color: var(--muted); max-width: 660px; font-size: 15px; }
+.mk-cta { display: flex; gap: 10px; margin-top: 26px; flex-wrap: wrap; }
+.btn { display: inline-block; padding: 10px 18px; background: var(--accent); color: #fff;
+  text-transform: uppercase; letter-spacing: 0.05em; font-size: 13px; border: 1px solid var(--accent); }
+.btn:hover { background: var(--kick); border-color: var(--kick); color: #fff; }
+.btn.ghost { background: transparent; border: 1px solid #2a2a2a; color: var(--text); }
+.btn.ghost:hover { border-color: var(--muted); color: var(--text); }
+section.mk-s { padding: 40px 0; border-top: 1px solid var(--border); }
+section.mk-s h2 { margin-top: 0; }
+.grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.feat { border: 1px solid var(--border); background: var(--surface); padding: 18px; }
+.feat h3 { margin: 0 0 6px; font-size: 13px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; }
+.feat h3::before { content: "/ "; color: var(--accent); }
+.feat p { margin: 0; color: var(--muted); font-size: 13px; }
+pre.code { background: #0d0d0d; border: 1px solid var(--border); padding: 14px 16px;
+  overflow-x: auto; font-size: 12.5px; line-height: 1.6; margin: 14px 0; }
+pre.code .c { color: var(--faint); }
+.price-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.price { border: 1px solid var(--border); background: var(--surface); padding: 20px; }
+.price.hot { border-color: var(--accent); }
+.price h3 { margin: 0; font-size: 12px; font-weight: 500; text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--muted); }
+.price .amt { font-size: 30px; font-weight: 600; margin: 6px 0 2px; }
+.price .amt small { font-size: 13px; font-weight: 400; color: var(--faint); }
+.price ul { list-style: none; margin: 12px 0 0; padding: 0; color: var(--muted); font-size: 13px; }
+.price ul li { padding: 3px 0; }
+.price ul li::before { content: "+ "; color: var(--accent); }
+footer.mk-f { border-top: 1px solid var(--border); padding: 26px 0 48px; margin-top: 40px;
+  color: var(--faint); font-size: 12px; display: flex; gap: 18px; flex-wrap: wrap; }
+footer.mk-f a { color: var(--muted); }
+@media (max-width: 760px) {
+  .mk-hero { padding: 36px 0 28px; }
+  .mk-cta .btn { flex: 1 1 auto; text-align: center; }
+}
+"###
+
+priv fn feat(mut b: html.Buffer, title: str, body: str) {
+    b.open("div", [("class", "feat")])
+    b.element("h3", [], title)
+    b.element("p", [], body)
+    b.close("div")
+}
+
+priv fn price(mut b: html.Buffer, hot: bool, name: str, amt: str, per: str, items: [str]) {
+    let cls: str = if hot { "price hot" } else { "price" }
+    b.open("div", [("class", cls)])
+    b.element("h3", [], name)
+    b.open("div", [("class", "amt")])
+    b.text(amt)
+    b.element("small", [], per)
+    b.close("div")
+    b.open("ul", [])
+    for item in items {
+        b.element("li", [], item.clone())
+    }
+    b.close("ul")
+    b.close("div")
+}
+
+/// The landing page. `can_setup` is true while no account exists yet.
+pub fn page_marketing(can_setup: bool) -> http.Response {
+    let cta: str = if can_setup { "/setup" } else { "/login" }
+    let cta_label: str = if can_setup { "Claim this server" } else { "Sign in" }
+    let b: html.Buffer = html.Buffer.with_capacity(24 * 1024)
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    b.void_element("meta", [("name", "description"), ("content", "Blotel is open-source, OpenTelemetry-native observability in one binary: traces, logs, metrics, uptime monitors and log archives on SQLite.")])
+    b.element("title", [], "Blotel · Blood + OTel observability in one binary")
+    b.style(html.Css.raw_trusted(STYLE.clone()))
+    b.style(html.Css.raw_trusted(MARKET_STYLE.clone()))
+    b.close("head")
+    b.open("body", [("class", "mk")])
+
+    b.open("div", [("class", "top")])
+    b.element("span", [("class", "logo")], "blotel")
+    b.open("nav", [])
+    b.element("a", [("href", "#features")], "Features")
+    b.element("a", [("href", "#selfhost")], "Self-host")
+    b.element("a", [("href", "#pricing")], "Pricing")
+    b.close("nav")
+    b.element("a", [("class", "btn ghost"), ("href", cta.clone())], cta_label.clone())
+    b.close("div")
+
+    b.open("main", [])
+
+    b.open("div", [("class", "mk-hero")])
+    b.element("div", [("class", "kicker")], "Open-source observability · Apache-2.0")
+    b.open("h1", [])
+    b.text("Your telemetry. ")
+    b.element("em", [], "One binary.")
+    b.text(" No cluster.")
+    b.close("h1")
+    b.element("p", [("class", "mk-sub")], "Blotel is an OpenTelemetry-native observability server written in Blood. Traces, logs, metrics, uptime monitors and log archives for every org you run — stored in SQLite, deployed in one container, running on one machine.")
+    b.open("div", [("class", "mk-cta")])
+    b.element("a", [("class", "btn"), ("href", cta)], cta_label)
+    b.element("a", [("class", "btn ghost"), ("href", "#selfhost")], "Self-host in 60 seconds")
+    b.close("div")
+    b.close("div")
+
+    b.open("section", [("class", "mk-s"), ("id", "features")])
+    b.element("h2", [], "Everything the big stacks do, without the stack")
+    b.open("div", [("class", "grid3")])
+    feat(mut b, "Distributed traces", "Span waterfalls, per-service p50/p95/p99 latency, error rates and endpoint breakdowns, straight from your OTel SDK.")
+    feat(mut b, "Log search", "Full-text search with severity filters, trace correlation and per-minute volume histograms.")
+    feat(mut b, "Metrics", "Gauges, counters and histograms with charts. OTLP in, graphs out.")
+    feat(mut b, "Uptime monitors", "HTTP checks down to 15-second intervals with consecutive-failure state, latency history and status badges.")
+    feat(mut b, "Log archives", "Retention runs on your schedule: old logs compress to downloadable gzipped NDJSON instead of silently vanishing.")
+    feat(mut b, "Multi-tenant orgs", "Organizations, members and scoped ingest keys. One server, every team and client project isolated.")
+    b.close("div")
+    b.close("section")
+
+    b.open("section", [("class", "mk-s")])
+    b.element("h2", [], "Speaks fluent OpenTelemetry")
+    b.element("p", [("class", "mk-sub")], "Point any official OTel SDK at Blotel with three environment variables. No agents, no collectors, no vendor shims.")
+    b.open("pre", [("class", "code")])
+    b.text(r###"OTEL_EXPORTER_OTLP_ENDPOINT=https://blotel.dev
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_HEADERS="x-blotel-ingest-key=blotel_ik_..."
+"###)
+    b.close("pre")
+    b.close("section")
+
+    b.open("section", [("class", "mk-s"), ("id", "selfhost")])
+    b.element("h2", [], "Self-host in 60 seconds")
+    b.element("p", [("class", "mk-sub")], "One container, one volume, one port. SQLite inside: nothing else to install, operate or page anyone about.")
+    b.open("pre", [("class", "code")])
+    b.text(r###"docker compose up -d
+# dashboard + OTLP ingest on :4318, data in one volume
+"###)
+    b.close("pre")
+    b.element("p", [("class", "note")], "Apache-2.0 licensed. All features, no caps, no feature gates. The self-hosted product is the product.")
+    b.close("section")
+
+    b.open("section", [("class", "mk-s"), ("id", "pricing")])
+    b.element("h2", [], "Pricing")
+    b.open("div", [("class", "price-grid")])
+    price(mut b, false, "Open source", "$0", " forever", [
+        "Self-host with Docker",
+        "All features, no caps",
+        "Unlimited orgs and users",
+        "Apache-2.0",
+    ])
+    price(mut b, false, "Cloud Starter", "$15", "/mo", [
+        "25 GB ingest pooled",
+        "14-day retention + archives",
+        "20 monitors, 60s interval",
+        "Unlimited team members",
+    ])
+    price(mut b, true, "Cloud Pro", "$39", "/mo", [
+        "100 GB ingest pooled",
+        "90-day retention",
+        "100 monitors, 30s interval",
+        "Priority support",
+    ])
+    price(mut b, false, "Dedicated", "$99", "/mo and up", [
+        "Your own isolated instance",
+        "Your data: one SQLite file",
+        "Custom domain, backups, SLA",
+        "Export everything, any time",
+    ])
+    b.close("div")
+    b.element("p", [("class", "note")], "Cloud plans are coming soon. Self-hosting is ready today and stays free.")
+    b.close("section")
+
+    b.open("footer", [("class", "mk-f")])
+    b.element("span", [], "Blotel — blood + OTel")
+    b.element("span", [], "Apache-2.0")
+    b.open("span", [])
+    b.text("Written in ")
+    b.element("a", [("href", "https://blood-lang.org")], "Blood")
+    b.close("span")
+    b.close("footer")
+
+    b.close("main")
+    b.close("body")
+    b.close("html")
+    http.Response.html(200, b.finish())
+}
+

@@ -12,7 +12,7 @@ feature map and architecture.
   `otlp.blood` OTLP logs+metrics decoders · `ingest.blood` OTLP endpoints ·
   `store.blood` writes · `query.blood` reads · `monitors.blood` uptime checks ·
   `archive.blood` retention/archives · `ui.blood`+`pages.blood`+`web.blood`
-  dashboard · `main.blood` entrypoint/workers/e2e tests.
+  dashboard · `marketing.blood` public landing page · `main.blood` entrypoint/workers/e2e tests.
 - The published `otel` package (v0.0.25) models traces only; logs/metrics
   requests are decoded in `otlp.blood` over `pkg/proto`. Do not import
   `otel.LogRecord`/`otel.Metric` — they do not exist in the locked dep.
