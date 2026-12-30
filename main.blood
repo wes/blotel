@@ -65,9 +65,11 @@ priv fn run_server(port: u16) -> Result<(), str>
     defer signals.close() ?? ()
     std.sys.Stdio.eprintln("blotel listening on http://0.0.0.0:$port (dashboard and OTLP ingest)")
     // Browsers with fat cookie jars or header-injecting extensions overflow the
-    // 8 KiB default request-head cap (431), and OTLP exporters batch bodies
-    // past the 1 MiB default (413): allow 64 KiB heads and 8 MiB bodies.
-    let config: http.Config = http.Config { max_head: 64 * 1024, max_body: 8 * 1024 * 1024 }
+    // 8 KiB default request-head cap (431), a Chrome form POST plus a hosting
+    // proxy's forwarding headers overflows the 32-line default (431), and OTLP
+    // exporters batch bodies past the 1 MiB default (413): allow 64 KiB heads,
+    // 256 header lines, and 8 MiB bodies.
+    let config: http.Config = http.Config { max_head: 64 * 1024, max_headers: 256, max_body: 8 * 1024 * 1024 }
     try {
         http.serve_on_signals(listener, signals, http.ServeOptions { config: config }, { _ => .Continue })?
         .Ok(())
