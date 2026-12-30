@@ -3,7 +3,7 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates git clang-16 lld-16 xz-utils \
     && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://blood-lang.org/install.sh | sh
+RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
 ENV PATH="/root/.blood/bin:${PATH}" \
     BLOOD_CC=clang-16 \
     BLOOD_CPU=generic

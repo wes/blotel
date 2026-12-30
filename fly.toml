@@ -1,0 +1,9 @@
+# Image builds for hosted Blotel (and a starting point for self-hosting on
+# Fly). blotel-cloud releases a shared instance image from here:
+#   fly deploy -a blotel-core --build-only --push --image-label vN
+# To self-host instead: set app to your name, add a [mounts] volume at /data
+# and an [http_service] on internal_port 4318, then plain `fly deploy`.
+app = 'blotel-core'
+
+[build]
+dockerfile = 'Dockerfile'
