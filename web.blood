@@ -195,10 +195,21 @@ priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db }
         b.close("tr")
     }
     b.close("table")
-    b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/orgs"), ("style", "margin-top:10px")])
-    b.void_element("input", [("name", "name"), ("placeholder", "new org name"), ("required", "")])
-    b.element("button", [("type", "submit")], "Create organization")
-    b.close("form")
+    let provider: str = get_setting("provider_url")?
+    if provider.is_empty() {
+        b.open("form", [("class", "inline"), ("method", "post"), ("action", "/app/orgs"), ("style", "margin-top:10px")])
+        b.void_element("input", [("name", "name"), ("placeholder", "new org name"), ("required", "")])
+        b.element("button", [("type", "submit")], "Create organization")
+        b.close("form")
+    } else {
+        // A provider-hosted instance: each organization is its own server,
+        // so creating, resizing and billing live on the provider dashboard.
+        b.open("p", [("class", "note"), ("style", "margin-top:10px")])
+        b.text("Organizations are created and managed on ")
+        b.element("a", [("href", provider.clone())], "your provider's dashboard")
+        b.text(".")
+        b.close("p")
+    }
     page("Settings", "Settings", v.email, v.org_name, b.finish())
 }
 

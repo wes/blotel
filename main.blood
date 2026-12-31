@@ -97,6 +97,10 @@ pub fn main() -> u8 {
                 // control plane; empty (the self-host default) keeps the
                 // open first-visitor /setup.
                 set_setting("setup_token", env_str("BLOTEL_SETUP_TOKEN", ""))?
+                // A hosted instance's organizations are created and billed on
+                // the provider's dashboard; empty (self-host) keeps the local
+                // create-organization form.
+                set_setting("provider_url", env_str("BLOTEL_PROVIDER_URL", ""))?
                 provide { BlotelApp } {
                     let outcome: Result<(), str> = scope {
                         let monitors = fork { monitor_loop() }
@@ -218,6 +222,18 @@ test "health, login flow and dashboard pages respond" {
         let mk_res: http.TestRes = http.call_req(http.TestReq.get("/"))
         assert mk_res.status == 303
         assert (mk_res.header("location") ?? "") == "/login"
+
+        // Self-host keeps the local create-organization form; a
+        // provider-hosted instance links to the provider dashboard instead.
+        let st1: http.TestRes = http.call_req(http.TestReq.get("/app/settings")
+            .header("cookie", "blotel_session=$token"))
+        assert st1.body_text()?.contains("Create organization")
+        set_setting("provider_url", "https://blotel.dev/dashboard")?
+        let st2: http.TestRes = http.call_req(http.TestReq.get("/app/settings")
+            .header("cookie", "blotel_session=$token"))
+        assert !st2.body_text()?.contains("Create organization")
+        assert st2.body_text()?.contains("https://blotel.dev/dashboard")
+        set_setting("provider_url", "")?
     }
 }
 
