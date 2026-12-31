@@ -126,7 +126,7 @@ priv fn setup_form(error: str, claim_token: str, org_prefill: str) -> http.Respo
 
 // --- settings / monitors / archives pages ---
 
-priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+priv fn page_settings(v: Viewer, new_key: str, base: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let org: OrgRow = get_org(v.org_id)? ?? fail sql.Error.NotFound {}
     let keys: Vec<KeyRow> = list_keys(v.org_id)?
     let orgs: Vec<OrgRow> = user_orgs(v.user_id)?
@@ -139,13 +139,9 @@ priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db, 
     b.text("Name ")
     b.void_element("input", [("name", "name"), ("value", org.name.clone())])
     b.close("label")
-    b.open("label", [])
-    b.text("Log retention (days) ")
-    b.void_element("input", [("name", "retention"), ("type", "number"), ("min", "1"), ("max", "3650"), ("value", "${org.retention_days}")])
-    b.close("label")
     b.element("button", [("type", "submit")], "Save")
     b.close("form")
-    b.element("p", [("class", "note")], "Logs older than retention are archived to gzipped NDJSON on disk, then removed from the hot store. Spans and metrics past retention are pruned.")
+    b.element("p", [("class", "note")], "Retention follows your plan's storage: recent telemetry stays hot for fast queries, older data moves to compressed archives, and only when storage fills is the oldest data trimmed first.")
 
     b.element("h2", [], "Ingest keys")
     if !new_key.is_empty() {
@@ -153,7 +149,14 @@ priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db, 
         b.text("New key (copy it now, it is not shown again): ")
         b.element("code", [], new_key.clone())
         b.close("div")
-        b.element("p", [("class", "note")], "Point any OpenTelemetry SDK at this server: OTEL_EXPORTER_OTLP_ENDPOINT=http://<host>:<port> OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_HEADERS=\"x-blotel-ingest-key=$new_key\"")
+        b.element("p", [("class", "note")], "Ready to paste — this block has the key filled in. Hand it to your coding agent, or follow it yourself; the Setup page explains each step.")
+        b.element("pre", [("class", "agentblock")], otel_handoff(base.clone(), new_key.clone()))
+    } else {
+        b.open("p", [("class", "note")])
+        b.text("Create a key, then this page gives you a complete copy/paste setup block for it. The ")
+        b.element("a", [("href", "/app/setup")], "Setup page")
+        b.text(" has the same instructions with a key placeholder.")
+        b.close("p")
     }
     b.open("table", [])
     b.raw_trusted("<tr><th>Name</th><th>Key</th><th>Created</th><th></th></tr>")
@@ -325,6 +328,14 @@ priv fn download_archive(v: Viewer, archive_id: i64) -> http.Response needs { sq
 }
 
 
+/// The instance's public base URL, taken from the request itself so it
+/// is right on any domain the instance serves.
+priv fn request_base(req: http.Request) -> str {
+    let host: str = req.header("host") ?? "localhost:4318"
+    let proto: str = req.header("x-forwarded-proto") ?? "http"
+    "$proto://$host"
+}
+
 /// Past 110% of an enforced cap, ingest stops: the retention trimmer
 /// holds data at the cap, this holds runaway senders.
 priv fn ingest_blocked() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
@@ -373,6 +384,7 @@ pub fn app_routes() -> Vec<http.Endpoint> {
         http.post_route("/app/switch-org"),
         http.post_route("/sso"),
         http.get_route("/provider/usage"),
+        http.get_route("/app/setup"),
     ]
 }
 
@@ -550,15 +562,14 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
             let .Some(id) = parse_i64_param(req, 0) else { return http.Response.text(400, move "bad id") }
             download_archive(v, id)?
         },
-        23u32 => page_settings(v, "")?,
+        23u32 => page_settings(v, "", request_base(req))?,
+        31u32 => page_setup(v, request_base(req))?,
         24u32 => {
             let pairs: Vec<(str, str)> = parse_form(req)
             let name: str = form_get(pairs.view_of(), "name")
-            let retention: i64 = try { std.num.parse_i64(form_get(pairs.view_of(), "retention"))? } catch { _ => 7 }
-            let days: i64 = std.num.clamp<i64>(retention, 1, 3650)
             let oid: i64 = v.org_id
             if !name.is_empty() {
-                let _ = sql"UPDATE orgs SET name = $name, retention_days = $days WHERE id = $oid".exec()?
+                let _ = sql"UPDATE orgs SET name = $name WHERE id = $oid".exec()?
             }
             redirect("/app/settings")
         },
@@ -569,7 +580,7 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
             let key: str = create_ingest_key(v.org_id, name) catch {
                 _ => return redirect("/app/settings"),
             }
-            page_settings(v, key)?
+            page_settings(v, key, request_base(req))?
         },
         26u32 => {
             if parse_i64_param(req, 0) is .Some(id) {

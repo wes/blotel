@@ -18,6 +18,9 @@ a:hover { color: var(--kick); }
 .top { display: flex; align-items: center; gap: 20px; padding: 12px 24px;
   background: var(--bg); border-bottom: 1px solid var(--border); }
 a.logo { text-decoration: none; }
+.agentblock { background: #0d0d0d; border: 1px solid var(--border); padding: 14px 16px;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre;
+  overflow-x: auto; user-select: all; -webkit-user-select: all; margin: 10px 0 18px; }
 .top .logo { font-family: var(--wordmark); font-weight: 400; font-size: 20px; color: var(--accent);
   letter-spacing: 0.06em; text-transform: uppercase; }
 .top nav { display: flex; gap: 16px; flex: 1; }
@@ -166,6 +169,7 @@ pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -
     nav_link(mut b, "/app/metrics", "Metrics", active)
     nav_link(mut b, "/app/monitors", "Monitors", active)
     nav_link(mut b, "/app/archives", "Archives", active)
+    nav_link(mut b, "/app/setup", "Setup", active)
     nav_link(mut b, "/app/settings", "Settings", active)
     b.close("nav")
     let usage: i64 = storage_usage_bytes()?

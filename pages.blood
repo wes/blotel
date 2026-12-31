@@ -562,3 +562,44 @@ pub fn page_metric_detail(v: Viewer, name: str) -> http.Response needs { sql.Db,
     svg_chart(mut b, points.view_of())
     page(name, "Metrics", v.email, v.org_name, b.finish())?
 }
+
+/// The copy/paste OpenTelemetry handoff: `base` is this instance's own
+/// public URL and `key` the ingest key to embed, or a placeholder when
+/// the reader still has to create one.
+pub fn otel_handoff(base: str, key: str) -> str {
+    let k: str = if key.is_empty() { "<INGEST_KEY>" } else { key.clone() }
+    let keynote: str = if key.is_empty() {
+        "Create an ingest key at $base/app/settings (Ingest keys) and\nreplace <INGEST_KEY> everywhere below.\n\n"
+    } else {
+        ""
+    }
+    "Set up OpenTelemetry (OTel) reporting for this project, sending to the\nBlotel instance below. Use OTLP over HTTP with protobuf encoding.\n\nEnvironment for every instrumented service:\n  OTEL_EXPORTER_OTLP_ENDPOINT=$base\n  OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n  OTEL_EXPORTER_OTLP_HEADERS=x-blotel-ingest-key=$k\n  OTEL_SERVICE_NAME=<name each service>\n\n${keynote}Signal paths (SDKs derive these from the endpoint automatically):\n  traces   POST $base/v1/traces\n  logs     POST $base/v1/logs\n  metrics  POST $base/v1/metrics\n\n1. Traces and services: install the language's OpenTelemetry SDK with\n   auto-instrumentation (HTTP server/client, DB drivers), set the env\n   vars above, restart. Each service shows up on $base/app/services\n   within a minute of its first request.\n2. Logs: bridge the app's existing logger to the OTel logs API (most\n   SDKs ship a log bridge/appender), or point an OTel Collector's\n   filelog receiver at the log files and give its otlphttp exporter the\n   same endpoint and header.\n3. Metrics: enable the SDK's OTLP metric exporter (60s interval is\n   fine); runtime and HTTP metrics from auto-instrumentation are enough\n   to start.\n\nVerify from a shell (200 = accepted, 401 = key is wrong):\n  curl -s -o /dev/null -w '%{http_code}' -X POST \\\n    -H 'content-type: application/x-protobuf' \\\n    -H 'x-blotel-ingest-key: $k' \\\n    --data-binary '' $base/v1/traces"
+}
+
+/// GET /app/setup: how to get OTel reporting flowing, ready to hand to
+/// a coding agent verbatim.
+pub fn page_setup(v: Viewer, base: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let b: html.Buffer = html.Buffer.with_capacity(8192)
+    b.element("h1", [], "Send telemetry to Blotel")
+    b.open("p", [("class", "note")])
+    b.text("This instance ingests OpenTelemetry at ")
+    b.element("code", [], base.clone())
+    b.text(" — traces, logs and metrics over OTLP/HTTP. You need an ingest key from ")
+    b.element("a", [("href", "/app/settings")], "Settings")
+    b.text("; everything else is below.")
+    b.close("p")
+
+    b.element("h2", [], "Hand this to your coding agent")
+    b.element("p", [("class", "note")], "Click the block to select all of it. With a real key pasted in, it is a complete work order: an agent (or you) can set up services, logs and metrics from it alone.")
+    b.element("pre", [("class", "agentblock")], otel_handoff(base.clone(), ""))
+
+    b.element("h2", [], "Services and traces")
+    b.element("p", [("class", "note")], "Install your language's OpenTelemetry SDK with auto-instrumentation, set the four environment variables from the block above, and restart. Each service appears under Services within a minute, with latency, throughput and error charts.")
+
+    b.element("h2", [], "Logs")
+    b.element("p", [("class", "note")], "Bridge your existing logger to the OTel logs API (most SDKs ship an appender), or run an OTel Collector with a filelog receiver pointed at your log files and an otlphttp exporter using the same endpoint and header. Lines land under Logs, linked to traces when they carry a trace id.")
+
+    b.element("h2", [], "Metrics")
+    b.element("p", [("class", "note")], "Enable the SDK's OTLP metric exporter — the runtime and HTTP metrics from auto-instrumentation are a good start. Charts appear under Metrics as points arrive.")
+    page("Setup", "Setup", v.email, v.org_name, b.finish())?
+}

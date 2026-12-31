@@ -1,6 +1,6 @@
 /// Log archives and retention.
 ///
-/// Logs older than an org's `retention_days` are exported to gzipped NDJSON
+/// Telemetry older than the fixed hot window is exported to gzipped NDJSON
 /// files under `<data_dir>/archives/org_<id>/` and then deleted from the hot
 /// store. Spans and metric points past retention are pruned in place.
 namespace blotel
@@ -241,6 +241,9 @@ priv fn write_archive(data_dir: str, org_id: i64, what: str, out: std.bytes.Byte
 /// One pass over every org: archive expired logs, spans and metric
 /// points, then prune old monitor checks and dead sessions. Returns
 /// rows archived.
+/// How long telemetry stays hot in SQLite before archiving: 14 days.
+priv const HOT_DAYS_NS: i64 = 14 * 86_400_000_000_000
+
 pub fn run_retention(data_dir: str)
     -> i64
     needs { sql.Db, std.sys.Fs, std.sys.Clock }
@@ -250,8 +253,11 @@ pub fn run_retention(data_dir: str)
     let now: i64 = now_ns()
     let total: i64 = 0
     for o in orgs {
-        let days: i64 = std.num.clamp<i64>(o.retention_days, 1, 3650)
-        let cutoff: i64 = now - days * 86_400_000_000_000
+        // Hot window is fixed: 14 days in SQLite, then compressed
+        // archives. Total retention follows the plan's storage cap,
+        // which trims the oldest archives first (orgs.retention_days
+        // is vestigial and ignored).
+        let cutoff: i64 = now - HOT_DAYS_NS
         total += archive_org_logs(data_dir, o.id, cutoff)?
         total += archive_org_spans(data_dir, o.id, cutoff)?
         total += archive_org_metrics(data_dir, o.id, cutoff)?
@@ -377,10 +383,11 @@ pub fn upload_archives() -> i64 needs { sql.Db, std.sys.Fs, std.sys.Process } fa
 test "expired logs are archived to a gzipped ndjson file and pruned" {
     provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory } {
         init_db()?
-        std.sys.Clock.sleep(std.time.seconds(1_000_000))
+        std.sys.Clock.sleep(std.time.seconds(3_000_000))
         let now: i64 = now_ns()
         let _ = sql"INSERT INTO orgs(id, slug, name, retention_days, created_ns) VALUES(1, 'acme', 'Acme', 7, $now)".exec()?
-        let old_ts: i64 = now - 10 * 86_400_000_000_000
+        // Older than the fixed 14-day hot window.
+        let old_ts: i64 = now - 20 * 86_400_000_000_000
         let batches: Vec<LogsBatch> = [LogsBatch {
             resource: [Kv { k: "service.name", v: "api" }],
             records: [

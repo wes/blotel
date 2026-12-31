@@ -290,6 +290,19 @@ test "health, login flow and dashboard pages respond" {
             .header("cookie", "blotel_session=$token"))
         assert st3.body_text()?.contains("<span class=\"logo\"")
 
+        // The setup page carries the instance's own URL, ready to hand off.
+        let setup: http.TestRes = http.call_req(http.TestReq.get("/app/setup")
+            .header("cookie", "blotel_session=$token")
+            .header("host", "acme.blotel.test")
+            .header("x-forwarded-proto", "https"))
+        assert setup.body_text()?.contains("OTEL_EXPORTER_OTLP_ENDPOINT=https://acme.blotel.test")
+        assert setup.body_text()?.contains("https://acme.blotel.test/v1/traces")
+        // Settings: no per-org retention knob; storage drives retention.
+        let sett: http.TestRes = http.call_req(http.TestReq.get("/app/settings")
+            .header("cookie", "blotel_session=$token"))
+        assert !sett.body_text()?.contains("Log retention")
+        assert sett.body_text()?.contains("/app/setup")
+
         // The nav shows stored telemetry against the plan cap.
         set_setting("storage_gb", "100")?
         let capped: http.TestRes = http.call_req(http.TestReq.get("/app")
