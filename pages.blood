@@ -126,7 +126,7 @@ priv fn avg_per_min(total: i64, w: Win) -> str {
     fmt_f64_1(total.to_f64() / minutes)
 }
 
-pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
     let w: Win = win_of(now, hours)
     let prev_from: i64 = w.since - (now - w.since)
@@ -201,7 +201,7 @@ pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std
         }
         b.close("table")
     }
-    page("Overview", "Overview", v.email, v.org_name, b.finish())
+    page("Overview", "Overview", v.email, v.org_name, b.finish())?
 }
 
 priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [ServiceStat], w: Win)
@@ -242,7 +242,7 @@ priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [Service
     b.close("table")
 }
 
-pub fn page_services(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_services(v: Viewer, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
     let w: Win = win_of(now, hours)
     let services: Vec<ServiceStat> = list_services(v.org_id, w.since)?
@@ -250,10 +250,10 @@ pub fn page_services(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std
     heading(mut b, "Services", "/app/services", hours)
     b.element("p", [("class", "note")], "Throughput, error rate and latency for every service sending spans via OTLP.")
     render_service_table(mut b, v.org_id, services.view_of(), w)?
-    page("Services", "Services", v.email, v.org_name, b.finish())
+    page("Services", "Services", v.email, v.org_name, b.finish())?
 }
 
-pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
     let w: Win = win_of(now, hours)
     let eps: Vec<EndpointStat> = service_endpoints(v.org_id, service, w.since)?
@@ -315,7 +315,7 @@ pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response
         b.close("tr")
     }
     b.close("table")
-    page(service, "Services", v.email, v.org_name, b.finish())
+    page(service, "Services", v.email, v.org_name, b.finish())?
 }
 
 priv fn fmt_f64_ms(x: f64) -> str {
@@ -323,7 +323,7 @@ priv fn fmt_f64_ms(x: f64) -> str {
     "${tenths / 10}.${if tenths % 10 < 0 { -(tenths % 10) } else { tenths % 10 }}ms"
 }
 
-pub fn page_traces(v: Viewer, service: str, q: str, only_errors: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_traces(v: Viewer, service: str, q: str, only_errors: bool) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let since: i64 = now_ns() - 86_400_000_000_000
     let rows: Vec<TraceSummary> = search_traces(v.org_id, service, q, only_errors, since)?
     let b: html.Buffer = html.Buffer.with_capacity(8192)
@@ -362,7 +362,7 @@ pub fn page_traces(v: Viewer, service: str, q: str, only_errors: bool) -> http.R
         }
         b.close("table")
     }
-    page("Traces", "Traces", v.email, v.org_name, b.finish())
+    page("Traces", "Traces", v.email, v.org_name, b.finish())?
 }
 
 priv fn span_depth(spans: [SpanRow], idx: u64) -> u64 {
@@ -381,14 +381,14 @@ priv fn span_depth(spans: [SpanRow], idx: u64) -> u64 {
     depth
 }
 
-pub fn page_trace_detail(v: Viewer, trace_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn page_trace_detail(v: Viewer, trace_id: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let spans: Vec<SpanRow> = trace_spans(v.org_id, trace_id)?
     let logs: Vec<LogRow> = search_logs(v.org_id, "", "", 0, trace_id, 0)?
     let b: html.Buffer = html.Buffer.with_capacity(8192)
     b.element("h1", [], "Trace ${trace_id[0..std.num.min<u64>(16, trace_id.len())]}…")
     if spans.len() == 0 {
         b.element("p", [("class", "note")], "No spans stored for this trace.")
-        return page("Trace", "Traces", v.email, v.org_name, b.finish())
+        return page("Trace", "Traces", v.email, v.org_name, b.finish())?
     }
     let t0: i64 = spans[0].start_ns
     let t_end: i64 = t0 + 1
@@ -421,7 +421,7 @@ pub fn page_trace_detail(v: Viewer, trace_id: str) -> http.Response needs { sql.
         b.element("h2", [], "Logs in this trace")
         render_log_table(mut b, logs.view_of())
     }
-    page("Trace", "Traces", v.email, v.org_name, b.finish())
+    page("Trace", "Traces", v.email, v.org_name, b.finish())?
 }
 
 pub fn render_log_table(mut b: html.Buffer, rows: [LogRow]) {
@@ -462,7 +462,7 @@ pub fn render_log_table(mut b: html.Buffer, rows: [LogRow]) {
     b.close("table")
 }
 
-pub fn page_logs(v: Viewer, service: str, q: str, min_sev: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_logs(v: Viewer, service: str, q: str, min_sev: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
     let since: i64 = now - 86_400_000_000_000
     let rows: Vec<LogRow> = search_logs(v.org_id, service, q, min_sev, "", since)?
@@ -487,7 +487,7 @@ pub fn page_logs(v: Viewer, service: str, q: str, min_sev: i64) -> http.Response
     bars(mut b, bks.view_of(), now / NS_PER_MIN, 60)
     b.element("p", [("class", "note")], "${rows.len()} lines (last 24h, newest first, max 200)")
     render_log_table(mut b, rows.view_of())
-    page("Logs", "Logs", v.email, v.org_name, b.finish())
+    page("Logs", "Logs", v.email, v.org_name, b.finish())?
 }
 
 priv fn svg_chart(mut b: html.Buffer, points: [MetricPointRow]) {
@@ -527,7 +527,7 @@ priv fn svg_chart(mut b: html.Buffer, points: [MetricPointRow]) {
     }
 }
 
-pub fn page_metrics(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn page_metrics(v: Viewer) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let rows: Vec<MetricInfo> = list_metrics(v.org_id)?
     let b: html.Buffer = html.Buffer.with_capacity(8192)
     b.element("h1", [], "Metrics")
@@ -550,15 +550,15 @@ pub fn page_metrics(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Err
         }
         b.close("table")
     }
-    page("Metrics", "Metrics", v.email, v.org_name, b.finish())
+    page("Metrics", "Metrics", v.email, v.org_name, b.finish())?
 }
 
-pub fn page_metric_detail(v: Viewer, name: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_metric_detail(v: Viewer, name: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let since: i64 = now_ns() - 3_600_000_000_000
     let points: Vec<MetricPointRow> = metric_series(v.org_id, name, since)?
     let b: html.Buffer = html.Buffer.with_capacity(8192)
     b.element("h1", [], name.clone())
     b.element("p", [("class", "note")], "${points.len()} points in the last hour")
     svg_chart(mut b, points.view_of())
-    page(name, "Metrics", v.email, v.org_name, b.finish())
+    page(name, "Metrics", v.email, v.org_name, b.finish())?
 }

@@ -37,7 +37,7 @@ priv fn monitor_loop()
 /// Archives and prunes expired telemetry every 10 minutes, then pushes
 /// finished archive files to object storage when it is configured.
 priv fn retention_loop(data_dir: str)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio }
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio }
 {
     loop {
         let archived: i64 = run_retention(data_dir) catch {
@@ -48,6 +48,15 @@ priv fn retention_loop(data_dir: str)
         }
         if archived > 0 {
             std.sys.Stdio.eprintln("archived $archived telemetry rows")
+        }
+        let trimmed: i64 = enforce_storage_cap() catch {
+            _ => {
+                std.sys.Stdio.eprintln("storage cap pass failed")
+                0
+            },
+        }
+        if trimmed > 0 {
+            std.sys.Stdio.eprintln("storage cap: removed $trimmed oldest chunks")
         }
         let uploaded: i64 = upload_archives() catch {
             _ => {
@@ -119,6 +128,11 @@ pub fn main() -> u8 {
                 set_setting("s3_endpoint", env_str("BLOTEL_S3_ENDPOINT", ""))?
                 set_setting("s3_access_key", env_str("BLOTEL_S3_ACCESS_KEY", ""))?
                 set_setting("s3_secret_key", env_str("BLOTEL_S3_SECRET_KEY", ""))?
+                // The plan's storage cap (GB) and whether to hold it
+                // locally (customer declined overage billing). 0/empty =
+                // uncapped, the self-host default.
+                set_setting("storage_gb", env_str("BLOTEL_STORAGE_GB", ""))?
+                set_setting("storage_enforce", env_str("BLOTEL_STORAGE_ENFORCE", ""))?
                 set_setting("data_dir", data_dir.clone())?
                 provide { BlotelApp } {
                     let outcome: Result<(), str> = scope {
@@ -270,6 +284,22 @@ test "health, login flow and dashboard pages respond" {
         assert !st2.body_text()?.contains("Create organization")
         assert st2.body_text()?.contains("https://blotel.dev/dashboard")
         set_setting("provider_url", "")?
+
+        // The nav shows stored telemetry against the plan cap.
+        set_setting("storage_gb", "100")?
+        let capped: http.TestRes = http.call_req(http.TestReq.get("/app")
+            .header("cookie", "blotel_session=$token"))
+        assert capped.body_text()?.contains("/ 100 GB")
+        set_setting("storage_gb", "")?
+
+        // The provider metering endpoint wants the setup token.
+        set_setting("setup_token", "prov-tok-1")?
+        assert http.call(.Get, "/provider/usage").status == 403
+        let usage_res: http.TestRes = http.call_req(http.TestReq.get("/provider/usage")
+            .header("x-blotel-provider-token", "prov-tok-1"))
+        assert usage_res.status == 200
+        assert usage_res.body_text()?.contains("bytes")
+        set_setting("setup_token", "")?
     }
 }
 

@@ -126,7 +126,7 @@ priv fn setup_form(error: str, claim_token: str, org_prefill: str) -> http.Respo
 
 // --- settings / monitors / archives pages ---
 
-priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let org: OrgRow = get_org(v.org_id)? ?? fail sql.Error.NotFound {}
     let keys: Vec<KeyRow> = list_keys(v.org_id)?
     let orgs: Vec<OrgRow> = user_orgs(v.user_id)?
@@ -210,10 +210,10 @@ priv fn page_settings(v: Viewer, new_key: str) -> http.Response needs { sql.Db }
         b.text(".")
         b.close("p")
     }
-    page("Settings", "Settings", v.email, v.org_name, b.finish())
+    page("Settings", "Settings", v.email, v.org_name, b.finish())?
 }
 
-priv fn page_monitors(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn page_monitors(v: Viewer) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let mons: Vec<MonitorRow> = list_monitors(v.org_id)?
     let b: html.Buffer = html.Buffer.with_capacity(8192)
     b.element("h1", [], "Uptime monitors")
@@ -266,10 +266,10 @@ priv fn page_monitors(v: Viewer) -> http.Response needs { sql.Db } fails { sql.E
         }
         b.close("div")
     }
-    page("Monitors", "Monitors", v.email, v.org_name, b.finish())
+    page("Monitors", "Monitors", v.email, v.org_name, b.finish())?
 }
 
-priv fn page_archives(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {
+priv fn page_archives(v: Viewer) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let rows: Vec<ArchiveRow> = list_archives(v.org_id)?
     let b: html.Buffer = html.Buffer.with_capacity(4096)
     b.element("h1", [], "Archives")
@@ -292,7 +292,7 @@ priv fn page_archives(v: Viewer) -> http.Response needs { sql.Db } fails { sql.E
         }
         b.close("table")
     }
-    page("Archives", "Archives", v.email, v.org_name, b.finish())
+    page("Archives", "Archives", v.email, v.org_name, b.finish())?
 }
 
 priv fn download_archive(v: Viewer, archive_id: i64) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
@@ -322,6 +322,20 @@ priv fn download_archive(v: Viewer, archive_id: i64) -> http.Response needs { sq
     http.Response.bytes(200, move bytes)
         .with_content_type("application/gzip")
         .with_header("content-disposition", "attachment; filename=\"$base\"")
+}
+
+
+/// Past 110% of an enforced cap, ingest stops: the retention trimmer
+/// holds data at the cap, this holds runaway senders.
+priv fn ingest_blocked() -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if !storage_enforced()? { return false }
+    let cap: i64 = storage_cap_bytes()?
+    if cap <= 0 { return false }
+    storage_usage_bytes()? > cap + cap / 10
+}
+
+priv fn storage_full() -> http.Response {
+    http.Response.text(429, move "storage cap reached: raise your plan or turn on overage billing in your provider dashboard")
 }
 
 // --- route table and dispatch ---
@@ -358,6 +372,7 @@ pub fn app_routes() -> Vec<http.Endpoint> {
         http.post_route("/app/orgs"),
         http.post_route("/app/switch-org"),
         http.post_route("/sso"),
+        http.get_route("/provider/usage"),
     ]
 }
 
@@ -372,7 +387,7 @@ priv fn parse_i64_param(req: http.Request, idx: u64) -> Option<i64> {
 
 priv fn dispatch(mut req: http.Request)
     -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
     fails { sql.Error }
 {
     match req.route_id() {
@@ -442,10 +457,10 @@ priv fn dispatch(mut req: http.Request)
         },
         // GET /health
         6u32 => http.Response.text(200, move "ok"),
-        // OTLP ingest
-        7u32 => handle_otlp(req, 0u8)?,
-        8u32 => handle_otlp(req, 1u8)?,
-        9u32 => handle_otlp(req, 2u8)?,
+        // OTLP ingest, refused past 110% of an enforced storage cap.
+        7u32 => if ingest_blocked()? { storage_full() } else { handle_otlp(req, 0u8)? },
+        8u32 => if ingest_blocked()? { storage_full() } else { handle_otlp(req, 1u8)? },
+        9u32 => if ingest_blocked()? { storage_full() } else { handle_otlp(req, 2u8)? },
         // POST /sso: the hosting provider's handoff. The control plane holds
         // this instance's setup token; a POST bearing it signs its customer
         // straight in, creating the admin account on first use. Disabled
@@ -470,6 +485,19 @@ priv fn dispatch(mut req: http.Request)
             }
             set_session_cookie(redirect("/app"), token)
         },
+        // GET /provider/usage: the hosting provider's metering poll,
+        // authenticated by this instance's setup token.
+        30u32 => {
+            let required: str = get_setting("setup_token")?
+            let provided: str = req.header("x-blotel-provider-token") ?? ""
+            if required.is_empty() || !eq_hash(provided, required) {
+                return http.Response.text(403, move "usage needs this instance's provider token")
+            }
+            let usage: i64 = storage_usage_bytes()?
+            let cap: i64 = storage_cap_bytes()?
+            http.Response.text(200, move "{\"bytes\": $usage, \"cap_gb\": ${cap / 1_000_000_000}}")
+                .with_content_type("application/json")
+        },
         // dashboard
         _ => {
             let .Some(v) = viewer_of(req)? else { return redirect("/login") }
@@ -480,7 +508,7 @@ priv fn dispatch(mut req: http.Request)
 
 priv fn dispatch_app(mut req: http.Request, v: Viewer)
     -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
     fails { sql.Error }
 {
     match req.route_id() {
@@ -590,7 +618,7 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
 }
 
 /// The HTTP application layer serving ingest and dashboard.
-pub layer BlotelApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } {
+pub layer BlotelApp: http.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let rts: Vec<http.Endpoint> = app_routes()
         for i in 0..rts.len() {

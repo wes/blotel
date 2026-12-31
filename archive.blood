@@ -262,6 +262,86 @@ pub fn run_retention(data_dir: str)
     total
 }
 
+
+/// Bytes of telemetry stored: live SQLite pages in use (total minus the
+/// freelist, so deletes count immediately) plus archive files, local or
+/// uploaded.
+pub fn storage_usage_bytes() -> i64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let used_pages: i64 = sql.sqlite.Sqlite.pragma_i64("page_count")? - sql.sqlite.Sqlite.pragma_i64("freelist_count")?
+    let page_size: i64 = sql.sqlite.Sqlite.pragma_i64("page_size")?
+    let archived: i64 = sql"SELECT COALESCE(SUM(bytes), 0) FROM archives".scalar<i64>()?
+    used_pages * page_size + archived
+}
+
+/// The plan's storage cap in bytes; 0 means uncapped (self-host default).
+pub fn storage_cap_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    let raw: str = get_setting("storage_gb")?
+    let gb: i64 = std.num.parse_i64(raw) catch { _ => 0 }
+    gb * 1_000_000_000
+}
+
+/// Whether the provider asked this instance to hold the cap itself (the
+/// customer declined overage billing).
+pub fn storage_enforced() -> bool needs { sql.Db } fails { sql.Error } {
+    get_setting("storage_enforce")? == "1"
+}
+
+@derive(sql.Row)
+priv struct OldestArchive {
+    id: i64,
+    path: str,
+}
+
+/// With enforcement on, keeps stored telemetry under the plan cap:
+/// the oldest archives go first, then the oldest hour of hot rows,
+/// until usage fits. Returns chunks removed.
+pub fn enforce_storage_cap() -> i64 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    if !storage_enforced()? { return 0 }
+    let cap: i64 = storage_cap_bytes()?
+    if cap <= 0 { return 0 }
+    trim_storage_to(cap)?
+}
+
+/// The working half of [[enforce_storage_cap]], split out so tests can
+/// pass a byte-level cap directly.
+pub fn trim_storage_to(cap: i64) -> i64 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let removed: i64 = 0
+    loop (guard: i64 = 0) {
+        if guard >= 200 { break }
+        if storage_usage_bytes()? <= cap { break }
+        match sql"SELECT id, path FROM archives ORDER BY from_ns LIMIT 1".query_opt<OldestArchive>()? {
+            .Some(a) => {
+                if a.path.starts_with("s3://") {
+                    let _ = s3_delete(a.path.clone())?
+                } else {
+                    let _ = try { std.sys.Fs.remove(a.path.clone())? } catch { _ => () }
+                }
+                let aid: i64 = a.id
+                let _ = sql"DELETE FROM archives WHERE id = $aid".exec()?
+            },
+            .None => {
+                // No archives left: drop the oldest hour of hot rows.
+                let m1: i64 = sql"SELECT COALESCE(MIN(start_ns), 0) FROM spans".scalar<i64>()?
+                let m2: i64 = sql"SELECT COALESCE(MIN(ts_ns), 0) FROM logs".scalar<i64>()?
+                let m3: i64 = sql"SELECT COALESCE(MIN(ts_ns), 0) FROM metric_points".scalar<i64>()?
+                let lo: i64 = 0
+                let mins: Vec<i64> = [m1, m2, m3]
+                for v in mins {
+                    if v > 0 && (lo == 0 || v < lo) { lo = v }
+                }
+                if lo == 0 { break }
+                let cutoff: i64 = lo + 3_600_000_000_000
+                let _ = sql"DELETE FROM spans WHERE start_ns < $cutoff".exec()?
+                let _ = sql"DELETE FROM logs WHERE ts_ns < $cutoff".exec()?
+                let _ = sql"DELETE FROM metric_points WHERE ts_ns < $cutoff".exec()?
+            },
+        }
+        removed += 1
+        continue(guard + 1)
+    }
+    removed
+}
+
 @derive(sql.Row)
 priv struct PendingArchive {
     id: i64,
@@ -334,5 +414,37 @@ test "expired logs are archived to a gzipped ndjson file and pruned" {
         assert !text.contains("fresh line")
         // Second pass archives nothing new.
         assert run_retention("/data")? == 0
+    }
+}
+
+test "storage cap trims oldest archives first, then hot rows" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory } {
+        init_db()?
+        // Two archives: the older one is 600 MB, the newer 500 MB.
+        let _ = sql"INSERT INTO archives(org_id, path, from_ns, to_ns, rows, bytes, created_ns) VALUES (1, '/data/a-old.gz', 100, 200, 10, 600000000, 300), (1, '/data/a-new.gz', 300, 400, 10, 500000000, 500)".exec()?
+        let _ = sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status) VALUES (1,'t1','s1','','old',2,'api',1000,1,0), (1,'t2','s2','','new',2,'api',9000000000000,1,0)".exec()?
+        // 1 GB cap: dropping the 600 MB archive is enough.
+        let removed: i64 = trim_storage_to(1_000_000_000)?
+        assert removed == 1
+        assert sql"SELECT count(*) FROM archives".scalar<i64>()? == 1
+        assert sql"SELECT path FROM archives".scalar<str>()? == "/data/a-new.gz"
+        // A tiny cap clears the last archive, then trims hot rows oldest
+        // first until nothing old remains.
+        let _ = trim_storage_to(100)?
+        assert sql"SELECT count(*) FROM archives".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM spans".scalar<i64>()? == 0
+        // Unconfigured enforcement is a no-op.
+        assert enforce_storage_cap()? == 0
+    }
+}
+
+test "storage usage math runs on sqlite memory" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        init_db()?
+        // Pages in use times page size, plus archive bytes.
+        assert storage_usage_bytes()? > 0
+        let _ = sql"INSERT INTO archives(org_id, path, from_ns, to_ns, rows, bytes, created_ns) VALUES (1, '/x', 1, 2, 1, 5000, 3)".exec()?
+        let base: i64 = storage_usage_bytes()?
+        assert base > 5000
     }
 }

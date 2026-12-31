@@ -23,6 +23,11 @@ a:hover { color: var(--kick); }
 .top nav a { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
 .top nav a.active, .top nav a:hover { color: var(--text); }
 .top .who { color: var(--faint); font-size: 12px; }
+.storagepill { color: var(--faint); font-size: 11px; border: 1px solid var(--border);
+  padding: 2px 9px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+a.storagepill:hover { color: var(--text); }
+.storagepill.warn { color: var(--warn); border-color: #4a4122; background: #1c180b; }
+.storagepill.err { color: var(--err); border-color: #4a1620; background: #1c0b0f; }
 main { max-width: 1200px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 19px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 16px; }
 h2 { font-size: 13px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em;
@@ -132,7 +137,8 @@ priv fn nav_link(mut b: html.Buffer, href: str, label: str, active: str) {
 }
 
 /// Shared page chrome around `body`. `active` names the current nav item.
-pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -> http.Response {
+/// The nav shows stored telemetry against the plan cap when one is set.
+pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let b: html.Buffer = html.Buffer.with_capacity(16 * 1024)
     b.doctype()
     b.open("html", [("lang", "en")])
@@ -155,6 +161,25 @@ pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -
     nav_link(mut b, "/app/archives", "Archives", active)
     nav_link(mut b, "/app/settings", "Settings", active)
     b.close("nav")
+    let usage: i64 = storage_usage_bytes()?
+    let cap: i64 = storage_cap_bytes()?
+    let (pill_cls, pill_txt): (str, str) = if cap > 0 {
+        let pct: i64 = usage * 100 / cap
+        let cls: str = if pct >= 100 {
+            "storagepill err"
+        } else if pct >= 80 {
+            "storagepill warn"
+        } else {
+            "storagepill"
+        }
+        (cls, "${fmt_gb(usage)} / ${cap / 1_000_000_000} GB")
+    } else {
+        ("storagepill", fmt_gb(usage))
+    }
+    b.open("a", [("href", "/app/archives"), ("class", pill_cls),
+        ("title", "Telemetry stored (live data + archives) against your plan")])
+    b.text(pill_txt)
+    b.close("a")
     b.element("span", [("class", "who")], "$org_name · $who")
     b.open("form", [("method", "post"), ("action", "/logout"), ("style", "margin:0")])
     b.element("button", [("class", "ghost"), ("type", "submit")], "Sign out")
@@ -238,6 +263,15 @@ pub fn fmt_f64_1(x: f64) -> str {
     let tenths: i64 = (ax * 10.0 + 0.5).to_i64()
     let s: str = "${tenths / 10}.${tenths % 10}"
     if neg { "-$s" } else { s }
+}
+
+/// Bytes as "840 MB" or "12.4 GB".
+pub fn fmt_gb(bytes: i64) -> str {
+    if bytes < 1_000_000_000 {
+        "${bytes / 1_000_000} MB"
+    } else {
+        "${fmt_f64_1(bytes.to_f64() / 1000000000.0)} GB"
+    }
 }
 
 /// A titled multi-series line chart in a .chart box. All series share one

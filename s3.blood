@@ -82,6 +82,22 @@ pub fn s3_fetch(stored: str, out_path: str) -> Result<(), str> needs { sql.Db, s
     .Ok(())
 }
 
+/// Deletes `stored` (an s3:// path written by [[s3_put_file]]) from the
+/// bucket.
+pub fn s3_delete(stored: str) -> Result<(), str> needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    let .Some(c) = s3_conf()? else { return .Err("object storage not configured") }
+    let head: str = "s3://${c.bucket}/"
+    if !stored.starts_with(head) { return .Err("archive lives in another bucket") }
+    let key: str = stored[head.len()..stored.len()]
+    let url: str = "https://${c.bucket}.${c.endpoint}/$key"
+    let cmd: std.sys.Command = s3_base(c.access_key.clone(), c.secret_key.clone())
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "DELETE")
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch { _ => return .Err("delete failed") }
+    .Ok(())
+}
+
 test "s3 helpers refuse politely when unconfigured" {
     provide { std.sys.Clock.Test, sql.sqlite.Memory, std.sys.SystemProcess } {
         init_db()?
