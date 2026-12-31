@@ -470,9 +470,9 @@ priv fn dispatch_app(mut req: http.Request, v: Viewer)
     fails { sql.Error }
 {
     match req.route_id() {
-        10u32 => page_overview(v)?,
-        11u32 => page_services(v)?,
-        12u32 => page_service_detail(v, req.param(0) ?? "")?,
+        10u32 => page_overview(v, parse_hours(query_get(req, "h")))?,
+        11u32 => page_services(v, parse_hours(query_get(req, "h")))?,
+        12u32 => page_service_detail(v, req.param(0) ?? "", parse_hours(query_get(req, "h")))?,
         13u32 => page_traces(v, query_get(req, "service"), query_get(req, "q"), query_get(req, "errors") == "1")?,
         14u32 => page_trace_detail(v, req.param(0) ?? "")?,
         15u32 => {

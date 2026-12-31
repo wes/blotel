@@ -61,14 +61,58 @@ pub struct Bucket {
     pub errors: i64,
 }
 
-/// Per-minute span volume buckets for sparklines.
-pub fn service_buckets(org_id: i64, service: str, since_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (start_ns / 60000000000) AS bucket, count(*) AS n, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+/// Per-bucket span volume for one service; `bucket_ns` sets the bucket width.
+pub fn service_buckets(org_id: i64, service: str, since_ns: i64, bucket_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (start_ns / $bucket_ns) AS bucket, count(*) AS n, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
 }
 
-/// Per-minute log volume buckets; `errors` counts severity >= 17.
-pub fn log_buckets(org_id: i64, since_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT (ts_ns / 60000000000) AS bucket, count(*) AS n, sum(CASE WHEN severity >= 17 THEN 1 ELSE 0 END) AS errors FROM logs WHERE org_id = $org_id AND ts_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+/// Per-bucket span volume across every service of the org.
+pub fn span_buckets(org_id: i64, since_ns: i64, bucket_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (start_ns / $bucket_ns) AS bucket, count(*) AS n, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+}
+
+/// Per-bucket volume for one operation (span name) of a service.
+pub fn endpoint_buckets(org_id: i64, service: str, name: str, since_ns: i64, bucket_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (start_ns / $bucket_ns) AS bucket, count(*) AS n, sum(CASE WHEN status = 2 THEN 1 ELSE 0 END) AS errors FROM spans WHERE org_id = $org_id AND service = $service AND name = $name AND start_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+}
+
+/// Per-bucket log volume; `errors` counts severity >= 17.
+pub fn log_buckets(org_id: i64, since_ns: i64, bucket_ns: i64) -> Vec<Bucket> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (ts_ns / $bucket_ns) AS bucket, count(*) AS n, sum(CASE WHEN severity >= 17 THEN 1 ELSE 0 END) AS errors FROM logs WHERE org_id = $org_id AND ts_ns >= $since_ns GROUP BY bucket ORDER BY bucket".query_as<Bucket>()?
+}
+
+@derive(sql.Row, std.Show, Copy)
+pub struct DurBucketRow {
+    pub bucket: i64,
+    pub dur_ns: i64,
+}
+
+/// Span durations tagged with their time bucket, sorted by (bucket, dur_ns)
+/// so per-bucket percentiles read straight off each run. Empty `service`
+/// means every service of the org.
+pub fn duration_buckets(org_id: i64, service: str, since_ns: i64, bucket_ns: i64) -> Vec<DurBucketRow> needs { sql.Db } fails { sql.Error } {
+    if service.is_empty() {
+        sql"SELECT (start_ns / $bucket_ns) AS bucket, dur_ns FROM spans WHERE org_id = $org_id AND start_ns >= $since_ns ORDER BY bucket, dur_ns LIMIT 50000".query_as<DurBucketRow>()?
+    } else {
+        sql"SELECT (start_ns / $bucket_ns) AS bucket, dur_ns FROM spans WHERE org_id = $org_id AND service = $service AND start_ns >= $since_ns ORDER BY bucket, dur_ns LIMIT 50000".query_as<DurBucketRow>()?
+    }
+}
+
+/// Row counts in [from, to), for the overview "vs previous window" deltas.
+pub fn count_spans(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $from_ns AND start_ns < $to_ns".scalar<i64>()?
+}
+
+pub fn count_span_errors(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $from_ns AND start_ns < $to_ns AND status = 2".scalar<i64>()?
+}
+
+pub fn count_logs(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM logs WHERE org_id = $org_id AND ts_ns >= $from_ns AND ts_ns < $to_ns".scalar<i64>()?
+}
+
+pub fn count_metric_points(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM metric_points WHERE org_id = $org_id AND ts_ns >= $from_ns AND ts_ns < $to_ns".scalar<i64>()?
 }
 
 @derive(sql.Row, std.Show)

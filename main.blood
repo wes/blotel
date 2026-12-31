@@ -217,6 +217,23 @@ test "health, login flow and dashboard pages respond" {
         assert page_res.body_text()?.contains("Overview")
         // Regression: the stylesheet must be inside a real <style> tag, not bare text.
         assert page_res.body_text()?.contains("<style>")
+        // The overview carries the chart row and the range picker.
+        assert page_res.body_text()?.contains("Span throughput")
+        assert page_res.body_text()?.contains("Error rate")
+        assert page_res.body_text()?.contains("Log volume")
+        assert page_res.body_text()?.contains("/app?h=24")
+        // A wider window renders too, with spans charted as SVG paths.
+        let _ = sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status) VALUES (1,'te1','se1','','GET /x',2,'api',${now_ns() - 1000},5000000,0), (1,'te2','se2','','GET /x',2,'api',${now_ns() - 2000},7000000,2)".exec()?
+        let wide: http.TestRes = http.call_req(http.TestReq.get("/app?h=24")
+            .header("cookie", "blotel_session=$token"))
+        assert wide.status == 200
+        assert wide.body_text()?.contains("svg")
+        let svc: http.TestRes = http.call_req(http.TestReq.get("/app/services/api?h=12")
+            .header("cookie", "blotel_session=$token"))
+        assert svc.status == 200
+        assert svc.body_text()?.contains("Latency")
+        assert svc.body_text()?.contains("Top operations")
+        assert svc.body_text()?.contains("spans / min")
 
         // The signed-out root redirects to login once an account exists.
         let mk_res: http.TestRes = http.call_req(http.TestReq.get("/"))

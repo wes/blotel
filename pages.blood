@@ -13,29 +13,170 @@ priv fn pct_ms(durs: [i64], p: u64) -> str {
     ms(percentile(durs, p))
 }
 
-pub fn page_overview(v: Viewer) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// A charting window: `hours` back from now, split into `n` buckets of
+/// `bucket_ns`, aligned so the last bucket is the current one.
+@derive(Copy)
+priv struct Win {
+    hours: i64,
+    since: i64,
+    bucket_ns: i64,
+    n: u64,
+    start_bucket: i64,
+}
+
+/// The `h` query parameter: 1 (default), 12 or 24 hours.
+pub fn parse_hours(raw: str) -> i64 {
+    if raw == "12" { 12 } else if raw == "24" { 24 } else { 1 }
+}
+
+priv fn win_of(now: i64, hours: i64) -> Win {
+    let (bucket_ns, n): (i64, i64) = if hours == 12 {
+        (600_000_000_000, 72)
+    } else if hours == 24 {
+        (1_200_000_000_000, 72)
+    } else {
+        (60_000_000_000, 60)
+    }
+    let start_bucket: i64 = now / bucket_ns - n + 1
+    Win { hours: hours, since: start_bucket * bucket_ns, bucket_ns: bucket_ns, n: n.to_u64(), start_bucket: start_bucket }
+}
+
+/// Page heading with the 1h/12h/24h range picker.
+priv fn heading(mut b: html.Buffer, title: str, path: str, hours: i64) {
+    b.open("div", [("class", "h1row")])
+    b.element("h1", [], title)
+    b.open("div", [("class", "range")])
+    let choices: Vec<(i64, str)> = [(1, "1h"), (12, "12h"), (24, "24h")]
+    for (h, label) in choices {
+        let cls: str = if h == hours { "active" } else { "" }
+        b.open("a", [("href", "$path?h=$h"), ("class", cls)])
+        b.text(label)
+        b.close("a")
+    }
+    b.close("div")
+    b.close("div")
+}
+
+/// Sparse buckets → dense series over the window: volume per minute, and
+/// error rate in percent.
+priv fn volume_series(buckets: [Bucket], w: Win) -> (Vec<f64>, Vec<f64>) {
+    let by: Map<i64, (i64, i64)> = Map.new<i64, (i64, i64)>()
+    for bk in buckets {
+        by.insert(bk.bucket, (bk.n, bk.errors))
+    }
+    let per_min: f64 = 60000000000.0 / w.bucket_ns.to_f64()
+    let vol: Vec<f64> = []
+    let errp: Vec<f64> = []
+    for i in 0..w.n {
+        let (n, e): (i64, i64) = by.lookup(w.start_bucket + i.to_i64()) ?? (0, 0)
+        vol.push(n.to_f64() * per_min)
+        errp.push(if n > 0 { e.to_f64() * 100.0 / n.to_f64() } else { 0.0 })
+    }
+    (vol, errp)
+}
+
+/// Duration rows (sorted by bucket, then duration) → dense p50/p95/p99
+/// series in milliseconds.
+priv fn latency_series(rows: [DurBucketRow], w: Win) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let pcts: Map<i64, (i64, i64, i64)> = Map.new<i64, (i64, i64, i64)>()
+    let durs: Vec<i64> = []
+    let cur: i64 = 0
+    let have: bool = false
+    for r in rows {
+        if have && r.bucket != cur {
+            pcts.insert(cur, (percentile(durs.view_of(), 50), percentile(durs.view_of(), 95), percentile(durs.view_of(), 99)))
+            durs = []
+        }
+        cur = r.bucket
+        have = true
+        durs.push(r.dur_ns)
+    }
+    if have && durs.len() > 0 {
+        pcts.insert(cur, (percentile(durs.view_of(), 50), percentile(durs.view_of(), 95), percentile(durs.view_of(), 99)))
+    }
+    let p50: Vec<f64> = []
+    let p95: Vec<f64> = []
+    let p99: Vec<f64> = []
+    for i in 0..w.n {
+        let (a, m, z): (i64, i64, i64) = pcts.lookup(w.start_bucket + i.to_i64()) ?? (0, 0, 0)
+        p50.push(a.to_f64() / 1000000.0)
+        p95.push(m.to_f64() / 1000000.0)
+        p99.push(z.to_f64() / 1000000.0)
+    }
+    (p50, p95, p99)
+}
+
+priv fn pct1(part: i64, total: i64) -> str {
+    if total == 0 { return "0%" }
+    let tenths: i64 = part * 1000 / total
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn delta_note(cur: i64, prev: i64) -> str {
+    if prev == 0 { return "" }
+    let d: i64 = (cur - prev) * 100 / prev
+    // A near-empty previous window makes the ratio meaningless.
+    if d > 999 || d < -999 { return "" }
+    if d >= 0 { "↑ $d% vs prev" } else { "↓ ${-d}% vs prev" }
+}
+
+/// Average volume per minute over the window, formatted.
+priv fn avg_per_min(total: i64, w: Win) -> str {
+    let minutes: f64 = (w.n.to_i64() * w.bucket_ns).to_f64() / 60000000000.0
+    fmt_f64_1(total.to_f64() / minutes)
+}
+
+pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
-    let since: i64 = now - 3_600_000_000_000
-    let o: Overview = overview(v.org_id, since)?
-    let lb: Vec<Bucket> = log_buckets(v.org_id, since)?
-    let services: Vec<ServiceStat> = list_services(v.org_id, since)?
+    let w: Win = win_of(now, hours)
+    let prev_from: i64 = w.since - (now - w.since)
+    let o: Overview = overview(v.org_id, w.since)?
+    let spans_now: i64 = count_spans(v.org_id, w.since, now)?
+    let spans_prev: i64 = count_spans(v.org_id, prev_from, w.since)?
+    let errs_now: i64 = count_span_errors(v.org_id, w.since, now)?
+    let logs_now: i64 = count_logs(v.org_id, w.since, now)?
+    let logs_prev: i64 = count_logs(v.org_id, prev_from, w.since)?
+    let mets_now: i64 = count_metric_points(v.org_id, w.since, now)?
+    let mets_prev: i64 = count_metric_points(v.org_id, prev_from, w.since)?
+    let sb: Vec<Bucket> = span_buckets(v.org_id, w.since, w.bucket_ns)?
+    let lb: Vec<Bucket> = log_buckets(v.org_id, w.since, w.bucket_ns)?
+    let dub: Vec<DurBucketRow> = duration_buckets(v.org_id, "", w.since, w.bucket_ns)?
+    let services: Vec<ServiceStat> = list_services(v.org_id, w.since)?
     let mons: Vec<MonitorRow> = list_monitors(v.org_id)?
 
-    let b: html.Buffer = html.Buffer.with_capacity(8192)
-    b.element("h1", [], "Overview")
+    let (vol, errp): (Vec<f64>, Vec<f64>) = volume_series(sb.view_of(), w)
+    let (lvol, _lerr): (Vec<f64>, Vec<f64>) = volume_series(lb.view_of(), w)
+    let (p50, p95, p99): (Vec<f64>, Vec<f64>, Vec<f64>) = latency_series(dub.view_of(), w)
+    let x0: str = fmt_ns_short(w.since)
+
+    let b: html.Buffer = html.Buffer.with_capacity(32768)
+    heading(mut b, "Overview", "/app", hours)
     b.open("div", [("class", "cards")])
-    card(mut b, "${o.spans_1h}", "spans / 1h")
-    card(mut b, "${o.logs_1h}", "log lines / 1h")
-    card(mut b, "${o.errors_1h}", "error spans / 1h")
+    card_delta(mut b, "$spans_now", "spans", delta_note(spans_now, spans_prev))
+    card_delta(mut b, "$logs_now", "log lines", delta_note(logs_now, logs_prev))
+    card_delta(mut b, "$mets_now", "metric points", delta_note(mets_now, mets_prev))
+    card(mut b, pct1(errs_now, spans_now), "error rate")
     card(mut b, "${o.services}", "active services")
     card(mut b, "${o.monitors_up} / ${o.monitors_up + o.monitors_down}", "monitors up")
     b.close("div")
 
-    b.element("h2", [], "Log volume (last hour)")
-    bars(mut b, lb.view_of(), now / NS_PER_MIN, 60)
+    b.open("div", [("class", "chartgrid")])
+    let tser: Vec<Series> = [Series { label: "spans", color: C_VOLUME, values: vol }]
+    line_chart(mut b, "Span throughput", tser.view_of(), "/min", x0.clone(), "now", true)
+    let eser: Vec<Series> = [Series { label: "errors", color: C_ERROR, values: errp }]
+    line_chart(mut b, "Error rate", eser.view_of(), "%", x0.clone(), "now", true)
+    let lser: Vec<Series> = [
+        Series { label: "p99", color: C_P99, values: p99 },
+        Series { label: "p95", color: C_P95, values: p95 },
+        Series { label: "p50", color: C_P50, values: p50 },
+    ]
+    line_chart(mut b, "Latency", lser.view_of(), "ms", x0.clone(), "now", false)
+    let gser: Vec<Series> = [Series { label: "log lines", color: C_VOLUME, values: lvol }]
+    line_chart(mut b, "Log volume", gser.view_of(), "/min", x0.clone(), "now", true)
+    b.close("div")
 
-    b.element("h2", [], "Services (last hour)")
-    render_service_table(mut b, v.org_id, services.view_of(), since)?
+    b.element("h2", [], "Services")
+    render_service_table(mut b, v.org_id, services.view_of(), w)?
 
     b.element("h2", [], "Monitors")
     if mons.len() == 0 {
@@ -63,7 +204,7 @@ pub fn page_overview(v: Viewer) -> http.Response needs { sql.Db, std.sys.Clock }
     page("Overview", "Overview", v.email, v.org_name, b.finish())
 }
 
-priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [ServiceStat], since: i64)
+priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [ServiceStat], w: Win)
     needs { sql.Db }
     fails { sql.Error }
 {
@@ -72,64 +213,100 @@ priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [Service
         return
     }
     b.open("table", [("class", "svcgrid")])
-    b.raw_trusted("<tr><th>Service</th><th class=num>Spans</th><th class=num>Requests</th><th class=num>Errors</th><th class=num>p50</th><th class=num>p95</th><th class=num>p99</th></tr>")
+    b.raw_trusted("<tr><th>Service</th><th>Throughput</th><th class=num>/min</th><th class=num>Error rate</th><th class=num>p50</th><th class=num>p95</th><th class=num>p99</th><th class=num>Spans</th></tr>")
     for s in services {
-        let durs: Vec<i64> = service_durations(org_id, s.service, since)?
+        let durs: Vec<i64> = service_durations(org_id, s.service, w.since)?
+        let bks: Vec<Bucket> = service_buckets(org_id, s.service, w.since, w.bucket_ns)?
+        let (vol, _e): (Vec<f64>, Vec<f64>) = volume_series(bks.view_of(), w)
         b.open("tr", [])
         b.open("td", [])
         b.element("a", [("href", "/app/services/${s.service}")], s.service.clone())
         b.close("td")
-        b.element("td", [("class", "num")], "${s.spans}")
-        b.element("td", [("class", "num")], "${s.requests}")
+        b.open("td", [])
+        spark(mut b, vol.view_of(), C_VOLUME, 120, 26)
+        b.close("td")
+        b.element("td", [("class", "num pct")], avg_per_min(s.spans, w))
         b.open("td", [("class", "num")])
         if s.errors > 0 {
-            b.element("span", [("class", "badge err")], "${s.errors}")
+            b.element("span", [("class", "badge err")], pct1(s.errors, s.spans))
         } else {
-            b.text("0")
+            b.text("0%")
         }
         b.close("td")
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 50))
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 95))
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 99))
+        b.element("td", [("class", "num")], "${s.spans}")
         b.close("tr")
     }
     b.close("table")
 }
 
-pub fn page_services(v: Viewer) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let since: i64 = now_ns() - 3_600_000_000_000
-    let services: Vec<ServiceStat> = list_services(v.org_id, since)?
-    let b: html.Buffer = html.Buffer.with_capacity(8192)
-    b.element("h1", [], "Services")
-    b.element("p", [("class", "note")], "RED metrics over the last hour, from server spans received via OTLP.")
-    render_service_table(mut b, v.org_id, services.view_of(), since)?
+pub fn page_services(v: Viewer, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: i64 = now_ns()
+    let w: Win = win_of(now, hours)
+    let services: Vec<ServiceStat> = list_services(v.org_id, w.since)?
+    let b: html.Buffer = html.Buffer.with_capacity(16384)
+    heading(mut b, "Services", "/app/services", hours)
+    b.element("p", [("class", "note")], "Throughput, error rate and latency for every service sending spans via OTLP.")
+    render_service_table(mut b, v.org_id, services.view_of(), w)?
     page("Services", "Services", v.email, v.org_name, b.finish())
 }
 
-pub fn page_service_detail(v: Viewer, service: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
-    let since: i64 = now - 3_600_000_000_000
-    let eps: Vec<EndpointStat> = service_endpoints(v.org_id, service, since)?
-    let bks: Vec<Bucket> = service_buckets(v.org_id, service, since)?
-    let durs: Vec<i64> = service_durations(v.org_id, service, since)?
+    let w: Win = win_of(now, hours)
+    let eps: Vec<EndpointStat> = service_endpoints(v.org_id, service, w.since)?
+    let bks: Vec<Bucket> = service_buckets(v.org_id, service, w.since, w.bucket_ns)?
+    let durs: Vec<i64> = service_durations(v.org_id, service, w.since)?
+    let dub: Vec<DurBucketRow> = duration_buckets(v.org_id, service, w.since, w.bucket_ns)?
+    let (vol, errp): (Vec<f64>, Vec<f64>) = volume_series(bks.view_of(), w)
+    let (p50, p95, p99): (Vec<f64>, Vec<f64>, Vec<f64>) = latency_series(dub.view_of(), w)
+    let x0: str = fmt_ns_short(w.since)
+    let total: i64 = durs.len().to_i64()
+    let errs: i64 = 0
+    for bk in bks {
+        errs += bk.errors
+    }
 
-    let b: html.Buffer = html.Buffer.with_capacity(8192)
-    b.element("h1", [], service.clone())
+    let b: html.Buffer = html.Buffer.with_capacity(32768)
+    heading(mut b, service.clone(), "/app/services/$service", hours)
     b.open("div", [("class", "cards")])
-    card(mut b, "${durs.len()}", "spans / 1h")
+    spark_card(mut b, avg_per_min(total, w), "spans / min", vol.view_of(), C_VOLUME)
+    spark_card(mut b, pct1(errs, total), "error rate", errp.view_of(), C_ERROR)
     card(mut b, pct_ms(durs.view_of(), 50), "p50")
     card(mut b, pct_ms(durs.view_of(), 95), "p95")
     card(mut b, pct_ms(durs.view_of(), 99), "p99")
     b.close("div")
-    b.element("h2", [], "Volume (last hour, red = errors)")
-    bars(mut b, bks.view_of(), now / NS_PER_MIN, 60)
-    b.element("h2", [], "Operations")
+
+    b.open("div", [("class", "chartgrid")])
+    let lser: Vec<Series> = [
+        Series { label: "p99", color: C_P99, values: p99 },
+        Series { label: "p95", color: C_P95, values: p95 },
+        Series { label: "p50", color: C_P50, values: p50 },
+    ]
+    line_chart(mut b, "Latency", lser.view_of(), "ms", x0.clone(), "now", false)
+    let tser: Vec<Series> = [Series { label: "spans", color: C_VOLUME, values: vol }]
+    line_chart(mut b, "Throughput", tser.view_of(), "/min", x0.clone(), "now", true)
+    let eser: Vec<Series> = [Series { label: "errors", color: C_ERROR, values: errp }]
+    line_chart(mut b, "Error rate", eser.view_of(), "%", x0.clone(), "now", true)
+    b.close("div")
+
+    b.element("h2", [], "Top operations")
     b.open("table", [])
-    b.raw_trusted("<tr><th>Name</th><th class=num>Hits</th><th class=num>Errors</th><th class=num>Avg</th><th class=num>Max</th></tr>")
-    for e in eps {
+    b.raw_trusted("<tr><th>Name</th><th>Throughput</th><th class=num>Hits</th><th class=num>Errors</th><th class=num>Avg</th><th class=num>Max</th></tr>")
+    for i in 0..eps.len() {
+        let e = eps.get_view(i) ?? continue
         b.open("tr", [])
         b.open("td", [])
         b.element("a", [("href", "/app/traces?service=${service}&q=${e.name}")], e.name.clone())
+        b.close("td")
+        b.open("td", [])
+        if i < 12 {
+            let ob: Vec<Bucket> = endpoint_buckets(v.org_id, service, e.name, w.since, w.bucket_ns)?
+            let (ovol, _oe): (Vec<f64>, Vec<f64>) = volume_series(ob.view_of(), w)
+            spark(mut b, ovol.view_of(), C_VOLUME, 120, 26)
+        }
         b.close("td")
         b.element("td", [("class", "num")], "${e.hits}")
         b.element("td", [("class", "num")], "${e.errors}")
@@ -289,7 +466,7 @@ pub fn page_logs(v: Viewer, service: str, q: str, min_sev: i64) -> http.Response
     let now: i64 = now_ns()
     let since: i64 = now - 86_400_000_000_000
     let rows: Vec<LogRow> = search_logs(v.org_id, service, q, min_sev, "", since)?
-    let bks: Vec<Bucket> = log_buckets(v.org_id, now - 3_600_000_000_000)?
+    let bks: Vec<Bucket> = log_buckets(v.org_id, now - 3_600_000_000_000, NS_PER_MIN)?
     let b: html.Buffer = html.Buffer.with_capacity(16384)
     b.element("h1", [], "Logs")
     b.open("form", [("class", "inline"), ("method", "get"), ("action", "/app/logs")])
@@ -340,12 +517,14 @@ priv fn svg_chart(mut b: html.Buffer, points: [MetricPointRow]) {
             path.push(" L$x $yi")
         }
     }
-    b.open("svg", [("viewBox", "0 0 800 130"), ("style", "width:100%;max-width:800px;background:var(--surface);border:1px solid var(--border);border-radius:8px")])
-    b.open("path", [("d", path), ("fill", "none"), ("stroke", "#dc1f3a"), ("stroke-width", "2")])
-    b.close("path")
-    b.element("text", [("x", "4"), ("y", "14"), ("fill", "#686868"), ("font-size", "10")], "$hi")
-    b.element("text", [("x", "4"), ("y", "124"), ("fill", "#686868"), ("font-size", "10")], "$lo")
-    b.close("svg")
+    b.element_with("svg", { t =>
+        t.attr("viewBox", "0 0 800 130")
+        t.attr("style", "width:100%;max-width:800px;background:var(--surface);border:1px solid var(--border);border-radius:8px")
+    }) { sb =>
+        sb.element("path", [("d", path.clone()), ("fill", "none"), ("stroke", "#dc1f3a"), ("stroke-width", "2")], "")
+        sb.element("text", [("x", "4"), ("y", "14"), ("fill", "#686868"), ("font-size", "10")], "$hi")
+        sb.element("text", [("x", "4"), ("y", "124"), ("fill", "#686868"), ("font-size", "10")], "$lo")
+    }
 }
 
 pub fn page_metrics(v: Viewer) -> http.Response needs { sql.Db } fails { sql.Error } {

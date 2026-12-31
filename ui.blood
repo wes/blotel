@@ -68,6 +68,25 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 .bars { display: flex; align-items: flex-end; gap: 2px; height: 40px; }
 .bars span { flex: 1; background: #3a3a3a; min-width: 2px; }
 .bars span.e { background: var(--err); }
+.h1row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.h1row h1 { margin: 0; }
+.range { display: flex; gap: 2px; margin: 0 0 16px; }
+.h1row .range { margin: 0 0 16px; }
+.range a { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  padding: 3px 9px; border: 1px solid var(--border); }
+.range a.active { color: var(--text); background: var(--surface2); border-color: #2a2a2a; }
+.chartgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin: 0 0 20px; }
+.chart { background: var(--surface); border: 1px solid var(--border); padding: 12px 14px 8px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+.chart-title { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; }
+.legend { display: inline-flex; gap: 10px; }
+.legend .lg { display: inline-flex; align-items: center; gap: 5px; color: var(--faint); font-size: 10px; }
+.legend .lg i { width: 8px; height: 8px; display: inline-block; border-radius: 50%; }
+svg.plot { width: 100%; height: auto; display: block; }
+svg.spark { display: block; }
+.card svg.spark { margin-top: 8px; }
+td svg.spark { margin: 0; }
+.delta { color: var(--faint); font-size: 10px; letter-spacing: 0.03em; margin-left: 8px; }
 .waterfall { background: var(--surface); border: 1px solid var(--border); padding: 10px; }
 .wrow { display: grid; grid-template-columns: 320px 1fr; gap: 10px; align-items: center;
   font-size: 12px; padding: 3px 4px; }
@@ -194,6 +213,187 @@ pub fn bars(mut b: html.Buffer, buckets: [Bucket], now_min: i64, minutes: i64) {
         b.open("span", [("class", cls), ("style", "height:$pct%"), ("title", "$n")])
         b.close("span")
     }
+    b.close("div")
+}
+
+/// Chart series colors, validated for the dark surface: categorical
+/// separation holds for normal vision and CVD at >= 3:1 contrast.
+pub const C_P50: str = "#5b86e8"
+pub const C_P95: str = "#cc861c"
+pub const C_P99: str = "#e23a5a"
+pub const C_VOLUME: str = "#8a7ff0"
+pub const C_ERROR: str = "#ff4258"
+
+/// One line on a chart.
+pub struct Series {
+    pub label: str,
+    pub color: str,
+    pub values: Vec<f64>,
+}
+
+/// `x` with one decimal.
+pub fn fmt_f64_1(x: f64) -> str {
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let tenths: i64 = (ax * 10.0 + 0.5).to_i64()
+    let s: str = "${tenths / 10}.${tenths % 10}"
+    if neg { "-$s" } else { s }
+}
+
+/// A titled multi-series line chart in a .chart box. All series share one
+/// y axis starting at zero; `unit` suffixes its labels. When `fill` is set
+/// the first series gets a soft area fill (single-series volume charts).
+/// Hover shows per-bucket values via native SVG tooltips.
+pub fn line_chart(mut b: html.Buffer, title: str, series: [Series], unit: str, x0: str, x1: str, fill: bool) {
+    b.open("div", [("class", "chart")])
+    b.open("div", [("class", "chart-head")])
+    b.element("span", [("class", "chart-title")], title)
+    if series.len() > 1 {
+        b.open("span", [("class", "legend")])
+        for s in series {
+            b.open("span", [("class", "lg")])
+            b.open("i", [("style", "background:${s.color}")])
+            b.close("i")
+            b.text(s.label.clone())
+            b.close("span")
+        }
+        b.close("span")
+    }
+    b.close("div")
+    let n: u64 = 0
+    let hi: f64 = 0.0
+    for s in series {
+        if s.values.len() > n { n = s.values.len() }
+        for v in s.values {
+            if v > hi { hi = v }
+        }
+    }
+    if n < 2 {
+        b.element("p", [("class", "note")], "Not enough data in this window yet.")
+        b.close("div")
+        return
+    }
+    if hi <= 0.0 { hi = 1.0 }
+    hi = hi * 1.15
+    b.element_with("svg", { t =>
+        t.attr("class", "plot")
+        t.attr("viewBox", "0 0 860 190")
+        t.attr("role", "img")
+        t.attr("aria-label", title.clone())
+    }) { sb =>
+        // Horizontal gridlines with y labels at 0, 1/3, 2/3 and the top.
+        for g in 0..4u64 {
+            let y: i64 = 160 - (g.to_i64() * 50)
+            sb.element("line", [("x1", "70"), ("x2", "850"), ("y1", "$y"), ("y2", "$y"),
+                ("stroke", "#1f1f1f"), ("stroke-dasharray", "3 4")], "")
+            let val: f64 = hi * g.to_f64() / 3.0
+            sb.element("text", [("x", "66"), ("y", "${y + 4}"), ("text-anchor", "end"),
+                ("fill", "#686868"), ("font-size", "13")], "${fmt_f64_1(val)}$unit")
+        }
+        // Area fill under the first series.
+        if fill && series.len() > 0 {
+            let area: str = "M70 160"
+            for i in 0..n {
+                let v: f64 = if i < series[0].values.len() { series[0].values[i] } else { 0.0 }
+                let x: i64 = 70 + (i * 780 / (n - 1)).to_i64()
+                let y: i64 = (160.0 - v / hi * 150.0).to_i64()
+                area.push(" L$x $y")
+            }
+            area.push(" L850 160 Z")
+            sb.element("path", [("d", area), ("fill", series[0].color.clone()), ("fill-opacity", "0.13"), ("stroke", "none")], "")
+        }
+        for s in series {
+            let path: str = ""
+            for i in 0..n {
+                let v: f64 = if i < s.values.len() { s.values[i] } else { 0.0 }
+                let x: i64 = 70 + (i * 780 / (n - 1)).to_i64()
+                let y: i64 = (160.0 - v / hi * 150.0).to_i64()
+                if i == 0 { path.push("M$x $y") } else { path.push(" L$x $y") }
+            }
+            sb.element("path", [("d", path), ("fill", "none"), ("stroke", s.color.clone()),
+                ("stroke-width", "2"), ("stroke-linejoin", "round")], "")
+        }
+        // Invisible per-bucket hover targets carrying native tooltips.
+        let dx: i64 = (780 / (n - 1)).to_i64()
+        for i in 0..n {
+            let x: i64 = 70 + (i * 780 / (n - 1)).to_i64() - dx / 2
+            let tip: str = ""
+            for s in series {
+                let v: f64 = if i < s.values.len() { s.values[i] } else { 0.0 }
+                tip.push("${s.label}: ${fmt_f64_1(v)}$unit\n")
+            }
+            sb.element_with("rect", { rt =>
+                rt.attr("x", "$x")
+                rt.attr("y", "10")
+                rt.attr("width", "${std.num.max<i64>(dx, 2)}")
+                rt.attr("height", "150")
+                rt.attr("fill", "transparent")
+            }) { rb =>
+                rb.element("title", [], tip.clone())
+            }
+        }
+        sb.element("text", [("x", "70"), ("y", "184"), ("fill", "#686868"), ("font-size", "13")], x0.clone())
+        sb.element("text", [("x", "850"), ("y", "184"), ("text-anchor", "end"),
+            ("fill", "#686868"), ("font-size", "13")], x1.clone())
+    }
+    b.close("div")
+}
+
+/// A small inline sparkline (line + soft area), scaled to its own peak.
+pub fn spark(mut b: html.Buffer, values: [f64], color: str, width: i64, height: i64) {
+    if values.len() < 2 {
+        b.element("span", [("class", "pct")], "—")
+        return
+    }
+    let hi: f64 = 0.0
+    for v in values {
+        if v > hi { hi = v }
+    }
+    if hi <= 0.0 { hi = 1.0 }
+    let n: u64 = values.len()
+    let base: i64 = height - 2
+    let pts: str = ""
+    for i in 0..n {
+        let v: f64 = values[i]
+        let x: i64 = (i * (width - 2).to_u64() / (n - 1)).to_i64() + 1
+        let y: i64 = (base.to_f64() - v / hi * (height - 5).to_f64()).to_i64()
+        pts.push("$x,$y ")
+    }
+    b.element_with("svg", { t =>
+        t.attr("class", "spark")
+        t.attr("viewBox", "0 0 $width $height")
+        t.attr("width", "$width")
+        t.attr("height", "$height")
+        t.attr("aria-hidden", "true")
+    }) { sb =>
+        sb.element("polygon", [("points", "1,$base ${pts}${width - 1},$base"),
+            ("fill", color.clone()), ("fill-opacity", "0.15"), ("stroke", "none")], "")
+        sb.element("polyline", [("points", pts.clone()), ("fill", "none"), ("stroke", color.clone()),
+            ("stroke-width", "1.5"), ("stroke-linejoin", "round")], "")
+    }
+}
+
+/// A stat card with a trailing delta note ("↑ 12% vs prev").
+pub fn card_delta(mut b: html.Buffer, value: str, label: str, delta: str) {
+    b.open("div", [("class", "card")])
+    b.open("div", [("class", "v")])
+    b.text(value)
+    b.close("div")
+    b.open("div", [("class", "l")])
+    b.text(label)
+    if !delta.is_empty() {
+        b.element("span", [("class", "delta")], delta)
+    }
+    b.close("div")
+    b.close("div")
+}
+
+/// A stat card with a sparkline under the value.
+pub fn spark_card(mut b: html.Buffer, value: str, label: str, values: [f64], color: str) {
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "v")], value)
+    b.element("div", [("class", "l")], label)
+    spark(mut b, values, color, 150, 26)
     b.close("div")
 }
 
