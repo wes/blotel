@@ -93,6 +93,9 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 .legend .lg i { width: 8px; height: 8px; display: inline-block; border-radius: 50%; }
 svg.plot { width: 100%; height: auto; display: block; }
 svg.spark { display: block; }
+.sparkcell { white-space: nowrap; }
+.sparkcell svg.spark { display: inline-block; vertical-align: middle; margin-right: 10px; }
+.sparkcell .dim { color: var(--faint); }
 .card svg.spark { margin-top: 8px; }
 td svg.spark { margin: 0; }
 .delta { color: var(--faint); font-size: 10px; letter-spacing: 0.03em; margin-left: 8px; }

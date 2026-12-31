@@ -213,30 +213,31 @@ priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [Service
         return
     }
     b.open("table", [("class", "svcgrid")])
-    b.raw_trusted("<tr><th>Service</th><th>Throughput</th><th class=num>/min</th><th class=num>Error rate</th><th class=num>p50</th><th class=num>p95</th><th class=num>p99</th><th class=num>Spans</th></tr>")
+    b.raw_trusted("<tr><th>Service</th><th class=num>p50</th><th class=num>p95</th><th class=num>p99</th><th>Throughput</th><th>Error rate</th></tr>")
     for s in services {
         let durs: Vec<i64> = service_durations(org_id, s.service, w.since)?
         let bks: Vec<Bucket> = service_buckets(org_id, s.service, w.since, w.bucket_ns)?
-        let (vol, _e): (Vec<f64>, Vec<f64>) = volume_series(bks.view_of(), w)
+        let (vol, errs): (Vec<f64>, Vec<f64>) = volume_series(bks.view_of(), w)
         b.open("tr", [])
         b.open("td", [])
         b.element("a", [("href", "/app/services/${s.service}")], s.service.clone())
         b.close("td")
-        b.open("td", [])
-        spark(mut b, vol.view_of(), C_VOLUME, 120, 26)
-        b.close("td")
-        b.element("td", [("class", "num pct")], avg_per_min(s.spans, w))
-        b.open("td", [("class", "num")])
-        if s.errors > 0 {
-            b.element("span", [("class", "badge err")], pct1(s.errors, s.spans))
-        } else {
-            b.text("0%")
-        }
-        b.close("td")
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 50))
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 95))
         b.element("td", [("class", "num pct")], pct_ms(durs.view_of(), 99))
-        b.element("td", [("class", "num")], "${s.spans}")
+        b.open("td", [("class", "sparkcell")])
+        spark(mut b, vol.view_of(), C_VOLUME, 120, 26)
+        b.element("span", [("class", "pct")], "${avg_per_min(s.spans, w)}/min")
+        b.close("td")
+        b.open("td", [("class", "sparkcell")])
+        // A clean service gets a muted flat line, not an alarming red one.
+        spark(mut b, errs.view_of(), if s.errors > 0 { C_ERROR } else { "#3a3a3f" }, 120, 26)
+        if s.errors > 0 {
+            b.element("span", [("class", "badge err")], pct1(s.errors, s.spans))
+        } else {
+            b.element("span", [("class", "pct dim")], "0%")
+        }
+        b.close("td")
         b.close("tr")
     }
     b.close("table")
