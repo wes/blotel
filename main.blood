@@ -247,3 +247,44 @@ test "setup honors a claim token when one is configured" {
         assert http.call_req(claim).status == 303
     }
 }
+
+test "sso signs the provider's customer in without a claim" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+        std.sys.Clock.sleep(std.time.seconds(1000))
+        init_db()?
+        set_setting("setup_token", "claim-abc123")?
+
+        // Only the provider's token signs anyone in.
+        let bad: http.TestReq = http.TestReq.post("/sso")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("token=wrong&email=c%40d.e&org=Acme")
+        assert http.call_req(bad).status == 403
+
+        // First SSO creates the admin account and starts a session.
+        let first: http.TestReq = http.TestReq.post("/sso")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("token=claim-abc123&email=c%40d.e&org=Acme+Inc")
+        let reply: http.TestRes = http.call_req(first)
+        assert reply.status == 303
+        assert (reply.header("location") ?? "") == "/app"
+        let cookie: str = (reply.header("set-cookie") ?? fail std.NotFound {}).to_owned()
+        let session: str = http.Cookie.get(cookie, SESSION_COOKIE) ?? fail std.NotFound {}
+        let page: http.TestRes = http.call_req(http.TestReq.get("/app")
+            .header("cookie", "blotel_session=$session"))
+        assert page.status == 200
+        assert page.body_text()?.contains("Acme Inc")
+
+        // A second SSO signs the same account in rather than duplicating it.
+        let again: http.TestRes = http.call_req(http.TestReq.post("/sso")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("token=claim-abc123&email=c%40d.e&org=Acme+Inc"))
+        assert again.status == 303
+        assert sql"SELECT COUNT(*) FROM users".scalar<i64>()? == 1
+
+        // Without a configured token, SSO stays off (self-hosting).
+        set_setting("setup_token", "")?
+        assert http.call_req(http.TestReq.post("/sso")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body_text("token=&email=c%40d.e&org=Acme")).status == 403
+    }
+}

@@ -143,6 +143,20 @@ pub struct UserRow {
     pub pw_hash: str,
 }
 
+/// Finds the user by email, creating them — with their own org and an
+/// unusable random password — on their first SSO sign-in. A hosting
+/// provider's control plane holds this instance's setup token and signs
+/// its customer in through POST /sso; that customer never claims the
+/// instance by hand.
+pub fn sso_user(email: str, org_name: str, org_slug: str)
+    -> i64
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { sql.Error, std.os.Errno }
+{
+    if sql"SELECT id FROM users WHERE email = $email".scalar_opt<i64>()? is .Some(id) { return id }
+    register_user(email, random_token()?, org_name, org_slug)?
+}
+
 /// Verifies credentials; returns the user id on success.
 pub fn verify_login(email: str, password: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let .Some(u) = sql"SELECT id, email, pw_salt, pw_hash FROM users WHERE email = $email".query_opt<UserRow>()? else {

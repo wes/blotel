@@ -332,6 +332,7 @@ pub fn app_routes() -> Vec<http.Endpoint> {
         http.post_route("/app/keys/{id}/delete"),
         http.post_route("/app/orgs"),
         http.post_route("/app/switch-org"),
+        http.post_route("/sso"),
     ]
 }
 
@@ -420,6 +421,30 @@ priv fn dispatch(mut req: http.Request)
         7u32 => handle_otlp(req, 0u8)?,
         8u32 => handle_otlp(req, 1u8)?,
         9u32 => handle_otlp(req, 2u8)?,
+        // POST /sso: the hosting provider's handoff. The control plane holds
+        // this instance's setup token; a POST bearing it signs its customer
+        // straight in, creating the admin account on first use. Disabled
+        // (403) when no setup token is configured, e.g. plain self-hosting.
+        29u32 => {
+            let required: str = get_setting("setup_token")?
+            let pairs: Vec<(str, str)> = parse_form(req)
+            let provided: str = form_get(pairs.view_of(), "token")
+            if required.is_empty() || !eq_hash(provided, required) {
+                return http.Response.text(403, move "sso needs this instance's provider token")
+            }
+            let email: str = form_get(pairs.view_of(), "email")
+            if email.is_empty() { return http.Response.text(400, move "sso needs an email") }
+            let org: str = form_get(pairs.view_of(), "org")
+            let name: str = if org.is_empty() { "Default" } else { org.clone() }
+            let uid: i64 = sso_user(email, name.clone(), slugify(name)) catch {
+                _ => return http.Response.text(500, move "could not create the account"),
+            }
+            let org_id: i64 = first_org(uid)? ?? return http.Response.text(500, move "no organization")
+            let token: str = create_session(uid, org_id) catch {
+                _ => return http.Response.text(500, move "could not start a session"),
+            }
+            set_session_cookie(redirect("/app"), token)
+        },
         // dashboard
         _ => {
             let .Some(v) = viewer_of(req)? else { return redirect("/login") }
