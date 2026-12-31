@@ -283,7 +283,12 @@ test "health, login flow and dashboard pages respond" {
             .header("cookie", "blotel_session=$token"))
         assert !st2.body_text()?.contains("Create organization")
         assert st2.body_text()?.contains("https://blotel.dev/dashboard")
+        // With a provider configured, the wordmark links to its site.
+        assert st2.body_text()?.contains("<a class=\"logo\" href=\"https://blotel.dev\"")
         set_setting("provider_url", "")?
+        let st3: http.TestRes = http.call_req(http.TestReq.get("/app/settings")
+            .header("cookie", "blotel_session=$token"))
+        assert st3.body_text()?.contains("<span class=\"logo\"")
 
         // The nav shows stored telemetry against the plan cap.
         set_setting("storage_gb", "100")?

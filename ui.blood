@@ -17,6 +17,7 @@ a { color: var(--link); text-decoration: none; }
 a:hover { color: var(--kick); }
 .top { display: flex; align-items: center; gap: 20px; padding: 12px 24px;
   background: var(--bg); border-bottom: 1px solid var(--border); }
+a.logo { text-decoration: none; }
 .top .logo { font-family: var(--wordmark); font-weight: 400; font-size: 20px; color: var(--accent);
   letter-spacing: 0.06em; text-transform: uppercase; }
 .top nav { display: flex; gap: 16px; flex: 1; }
@@ -150,7 +151,13 @@ pub fn page(title: str, active: str, who: str, org_name: str, body: html.Html) -
     b.close("head")
     b.open("body", [])
     b.open("div", [("class", "top")])
-    b.element("span", [("class", "logo")], "blotel")
+    // Hosted instances link the wordmark back to their provider's site.
+    let provider: str = get_setting("provider_url")?
+    if provider.is_empty() {
+        b.element("span", [("class", "logo")], "blotel")
+    } else {
+        b.element("a", [("class", "logo"), ("href", url_origin(provider))], "blotel")
+    }
     b.open("nav", [])
     nav_link(mut b, "/app", "Overview", active)
     nav_link(mut b, "/app/services", "Services", active)
@@ -263,6 +270,21 @@ pub fn fmt_f64_1(x: f64) -> str {
     let tenths: i64 = (ax * 10.0 + 0.5).to_i64()
     let s: str = "${tenths / 10}.${tenths % 10}"
     if neg { "-$s" } else { s }
+}
+
+
+/// The scheme and host of `url` ("https://blotel.dev/dashboard" ->
+/// "https://blotel.dev"); the whole string when it has no path.
+pub fn url_origin(url: str) -> str {
+    let n: u64 = url.len()
+    let slashes: i64 = 0
+    for i in 0..n {
+        if url.byte(i) == 47u8 {
+            slashes += 1
+            if slashes == 3 { return url[0..i].clone() }
+        }
+    }
+    url.clone()
 }
 
 /// Bytes as "840 MB" or "12.4 GB".
