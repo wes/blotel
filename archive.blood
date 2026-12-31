@@ -73,25 +73,174 @@ pub fn archive_org_logs(data_dir: str, org_id: i64, cutoff_ns: i64)
         out.push_str(std.json.encode(line))
         out.push_str("\n")
     }
-    let packed: Vec<u8> = std.compress.gzip.compress(out.view_of())
-    let bytes_len: i64 = packed.len().to_i64()
-
-    let dir: str = std.path.join(std.path.join(data_dir, "archives"), "org_$org_id")
-    std.sys.Fs.make_dir_all(dir)?
-    let stamp: str = fmt_ns(first_ns).replace(":", "").replace("-", "")
-    let fname: str = "logs-$stamp-$max_id.ndjson.gz"
-    let path: str = std.path.join(dir, fname)
-    std.sys.Fs.write(path, packed)?
-
     let n: i64 = rows.len().to_i64()
-    let created: i64 = now_ns()
-    let _ = sql"INSERT INTO archives(org_id, path, from_ns, to_ns, rows, bytes, created_ns) VALUES($org_id, $path, $first_ns, $last_ns, $n, $bytes_len, $created)".exec()?
+    write_archive(data_dir, org_id, "logs", out, first_ns, last_ns, max_id, n)?
     let _ = sql"DELETE FROM logs WHERE org_id = $org_id AND ts_ns < $cutoff_ns AND id <= $max_id".exec()?
     n
 }
 
-/// One pass over every org: archive expired logs, prune expired spans,
-/// metric points, old monitor checks and dead sessions. Returns logs archived.
+@derive(std.Json)
+priv struct ArchivedSpan {
+    ts: str,
+    trace_id: str,
+    span_id: str,
+    parent_span_id: str,
+    name: str,
+    kind: i64,
+    service: str,
+    env: str,
+    start_ns: i64,
+    dur_ns: i64,
+    status: i64,
+    status_msg: str,
+    attrs: str,
+}
+
+@derive(sql.Row)
+priv struct FullSpanRow {
+    id: i64,
+    trace_id: str,
+    span_id: str,
+    parent_span_id: str,
+    name: str,
+    kind: i64,
+    service: str,
+    env: str,
+    start_ns: i64,
+    dur_ns: i64,
+    status: i64,
+    status_msg: str,
+    attrs: str,
+}
+
+/// Archives expired spans for one org. Returns rows archived.
+pub fn archive_org_spans(data_dir: str, org_id: i64, cutoff_ns: i64)
+    -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let rows: Vec<FullSpanRow> = sql"SELECT id, trace_id, span_id, parent_span_id, name, kind, service, env, start_ns, dur_ns, status, status_msg, attrs FROM spans WHERE org_id = $org_id AND start_ns < $cutoff_ns ORDER BY start_ns LIMIT ${ARCHIVE_BATCH}".query_as<FullSpanRow>()?
+    if rows.len() == 0 { return 0 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 256)
+    let first_ns: i64 = 0
+    let last_ns: i64 = 0
+    let max_id: i64 = 0
+    for r in rows {
+        if first_ns == 0 { first_ns = r.start_ns }
+        last_ns = r.start_ns
+        if r.id > max_id { max_id = r.id }
+        let line: ArchivedSpan = ArchivedSpan {
+            ts: fmt_ns(r.start_ns),
+            trace_id: r.trace_id.clone(),
+            span_id: r.span_id.clone(),
+            parent_span_id: r.parent_span_id.clone(),
+            name: r.name.clone(),
+            kind: r.kind,
+            service: r.service.clone(),
+            env: r.env.clone(),
+            start_ns: r.start_ns,
+            dur_ns: r.dur_ns,
+            status: r.status,
+            status_msg: r.status_msg.clone(),
+            attrs: r.attrs.clone(),
+        }
+        out.push_str(std.json.encode(line))
+        out.push_str("\n")
+    }
+    let n: i64 = rows.len().to_i64()
+    write_archive(data_dir, org_id, "spans", out, first_ns, last_ns, max_id, n)?
+    let _ = sql"DELETE FROM spans WHERE org_id = $org_id AND start_ns < $cutoff_ns AND id <= $max_id".exec()?
+    n
+}
+
+@derive(std.Json)
+priv struct ArchivedMetric {
+    ts: str,
+    name: str,
+    ty: str,
+    unit: str,
+    service: str,
+    ts_ns: i64,
+    value: f64,
+    count: i64,
+    sum: f64,
+    attrs: str,
+}
+
+@derive(sql.Row)
+priv struct FullMetricRow {
+    id: i64,
+    name: str,
+    ty: str,
+    unit: str,
+    service: str,
+    ts_ns: i64,
+    value: f64,
+    count: i64,
+    sum: f64,
+    attrs: str,
+}
+
+/// Archives expired metric points for one org. Returns rows archived.
+pub fn archive_org_metrics(data_dir: str, org_id: i64, cutoff_ns: i64)
+    -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let rows: Vec<FullMetricRow> = sql"SELECT id, name, ty, unit, service, ts_ns, value, count, sum, attrs FROM metric_points WHERE org_id = $org_id AND ts_ns < $cutoff_ns ORDER BY ts_ns LIMIT ${ARCHIVE_BATCH}".query_as<FullMetricRow>()?
+    if rows.len() == 0 { return 0 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 160)
+    let first_ns: i64 = 0
+    let last_ns: i64 = 0
+    let max_id: i64 = 0
+    for r in rows {
+        if first_ns == 0 { first_ns = r.ts_ns }
+        last_ns = r.ts_ns
+        if r.id > max_id { max_id = r.id }
+        let line: ArchivedMetric = ArchivedMetric {
+            ts: fmt_ns(r.ts_ns),
+            name: r.name.clone(),
+            ty: r.ty.clone(),
+            unit: r.unit.clone(),
+            service: r.service.clone(),
+            ts_ns: r.ts_ns,
+            value: r.value,
+            count: r.count,
+            sum: r.sum,
+            attrs: r.attrs.clone(),
+        }
+        out.push_str(std.json.encode(line))
+        out.push_str("\n")
+    }
+    let n: i64 = rows.len().to_i64()
+    write_archive(data_dir, org_id, "metrics", out, first_ns, last_ns, max_id, n)?
+    let _ = sql"DELETE FROM metric_points WHERE org_id = $org_id AND ts_ns < $cutoff_ns AND id <= $max_id".exec()?
+    n
+}
+
+/// Gzips `out` to `<data_dir>/archives/org_<id>/<what>-<stamp>-<max_id>.ndjson.gz`
+/// and records it in the archives table.
+priv fn write_archive(data_dir: str, org_id: i64, what: str, out: std.bytes.Bytes, first_ns: i64, last_ns: i64, max_id: i64, n: i64)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let packed: Vec<u8> = std.compress.gzip.compress(out.view_of())
+    let bytes_len: i64 = packed.len().to_i64()
+    let dir: str = std.path.join(std.path.join(data_dir, "archives"), "org_$org_id")
+    std.sys.Fs.make_dir_all(dir)?
+    let stamp: str = fmt_ns(first_ns).replace(":", "").replace("-", "")
+    let fname: str = "$what-$stamp-$max_id.ndjson.gz"
+    let path: str = std.path.join(dir, fname)
+    std.sys.Fs.write(path, packed)?
+    let created: i64 = now_ns()
+    let _ = sql"INSERT INTO archives(org_id, path, from_ns, to_ns, rows, bytes, created_ns) VALUES($org_id, $path, $first_ns, $last_ns, $n, $bytes_len, $created)".exec()?
+}
+
+/// One pass over every org: archive expired logs, spans and metric
+/// points, then prune old monitor checks and dead sessions. Returns
+/// rows archived.
 pub fn run_retention(data_dir: str)
     -> i64
     needs { sql.Db, std.sys.Fs, std.sys.Clock }
@@ -104,9 +253,8 @@ pub fn run_retention(data_dir: str)
         let days: i64 = std.num.clamp<i64>(o.retention_days, 1, 3650)
         let cutoff: i64 = now - days * 86_400_000_000_000
         total += archive_org_logs(data_dir, o.id, cutoff)?
-        let oid: i64 = o.id
-        let _ = sql"DELETE FROM spans WHERE org_id = $oid AND start_ns < $cutoff".exec()?
-        let _ = sql"DELETE FROM metric_points WHERE org_id = $oid AND ts_ns < $cutoff".exec()?
+        total += archive_org_spans(data_dir, o.id, cutoff)?
+        total += archive_org_metrics(data_dir, o.id, cutoff)?
     }
     let check_cutoff: i64 = now - 30 * 86_400_000_000_000
     let _ = sql"DELETE FROM monitor_checks WHERE ts_ns < $check_cutoff".exec()?
@@ -114,8 +262,40 @@ pub fn run_retention(data_dir: str)
     total
 }
 
+@derive(sql.Row)
+priv struct PendingArchive {
+    id: i64,
+    org_id: i64,
+    path: str,
+}
+
+/// Moves finished archive files into object storage and frees the local
+/// copy. A no-op unless BLOTEL_S3_* is configured; failures leave the
+/// row untouched for the next pass. Returns files uploaded.
+pub fn upload_archives() -> i64 needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    if !s3_enabled()? { return 0 }
+    let rows: Vec<PendingArchive> = sql"SELECT id, org_id, path FROM archives WHERE path NOT LIKE 's3://%' ORDER BY id LIMIT 50".query_as<PendingArchive>()?
+    let n: i64 = 0
+    for r in rows {
+        let parts: Vec<str> = r.path.split("/")
+        let fname: str = parts.pop() catch { _ => "" }
+        if fname.is_empty() { continue }
+        let key: str = "archives/org_${r.org_id}/$fname"
+        match s3_put_file(r.path.clone(), key)? {
+            .Ok(stored) => {
+                let rid: i64 = r.id
+                let _ = sql"UPDATE archives SET path = $stored WHERE id = $rid".exec()?
+                let _ = try { std.sys.Fs.remove(r.path.clone())? } catch { _ => () }
+                n += 1
+            },
+            .Err(_) => {},
+        }
+    }
+    n
+}
+
 test "expired logs are archived to a gzipped ndjson file and pruned" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory } {
         init_db()?
         std.sys.Clock.sleep(std.time.seconds(1_000_000))
         let now: i64 = now_ns()
@@ -129,12 +309,23 @@ test "expired logs are archived to a gzipped ndjson file and pruned" {
             ],
         }]
         let _ = store_logs(1, batches.view_of())?
+        let _ = sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status) VALUES (1,'t1','s1','','GET /x',2,'api',$old_ts,5000000,0), (1,'t2','s2','','GET /y',2,'api',$now,1000000,0)".exec()?
+        let _ = sql"INSERT INTO metric_points(org_id, name, ty, unit, service, ts_ns, value) VALUES (1,'cpu','gauge','%','api',$old_ts,12.5), (1,'cpu','gauge','%','api',$now,13.5)".exec()?
         let archived: i64 = run_retention("/data")?
-        assert archived == 1
+        // One expired row each of logs, spans and metric points.
+        assert archived == 3
         assert sql"SELECT count(*) FROM logs WHERE org_id = 1".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM spans WHERE org_id = 1".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM metric_points WHERE org_id = 1".scalar<i64>()? == 1
         let arch: Vec<ArchiveRow> = list_archives(1)?
-        assert arch.len() == 1
-        let a = arch.get_view(0) ?? fail std.NotFound {}
+        assert arch.len() == 3
+        // Pick the logs file regardless of listing order.
+        let logs_idx: u64 = 0
+        for i in 0..arch.len() {
+            let cand = arch.get_view(i) ?? continue
+            if cand.path.contains("logs-") { logs_idx = i }
+        }
+        let a = arch.get_view(logs_idx) ?? fail std.NotFound {}
         assert a.rows == 1
         let packed: Vec<u8> = std.sys.Fs.read(a.path)?
         let plain: Vec<u8> = std.compress.gzip.decompress(packed.view_of(), 1_000_000)?

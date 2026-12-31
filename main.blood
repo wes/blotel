@@ -34,9 +34,10 @@ priv fn monitor_loop()
     }
 }
 
-/// Archives and prunes expired telemetry every 10 minutes.
+/// Archives and prunes expired telemetry every 10 minutes, then pushes
+/// finished archive files to object storage when it is configured.
 priv fn retention_loop(data_dir: str)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Stdio }
 {
     loop {
         let archived: i64 = run_retention(data_dir) catch {
@@ -46,7 +47,16 @@ priv fn retention_loop(data_dir: str)
             },
         }
         if archived > 0 {
-            std.sys.Stdio.eprintln("archived $archived log rows")
+            std.sys.Stdio.eprintln("archived $archived telemetry rows")
+        }
+        let uploaded: i64 = upload_archives() catch {
+            _ => {
+                std.sys.Stdio.eprintln("archive upload pass failed")
+                0
+            },
+        }
+        if uploaded > 0 {
+            std.sys.Stdio.eprintln("uploaded $uploaded archive files to object storage")
         }
         std.tasks.sleep(std.time.seconds(600)) catch { _ => return }
     }
@@ -101,6 +111,15 @@ pub fn main() -> u8 {
                 // the provider's dashboard; empty (self-host) keeps the local
                 // create-organization form.
                 set_setting("provider_url", env_str("BLOTEL_PROVIDER_URL", ""))?
+                // Object storage (Tigris): Litestream replicates the SQLite
+                // file (entry.sh); these let the app itself move archives
+                // into the same bucket. Empty = local disk only.
+                set_setting("s3_bucket", env_str("BLOTEL_S3_BUCKET", ""))?
+                set_setting("s3_prefix", env_str("BLOTEL_S3_PREFIX", ""))?
+                set_setting("s3_endpoint", env_str("BLOTEL_S3_ENDPOINT", ""))?
+                set_setting("s3_access_key", env_str("BLOTEL_S3_ACCESS_KEY", ""))?
+                set_setting("s3_secret_key", env_str("BLOTEL_S3_SECRET_KEY", ""))?
+                set_setting("data_dir", data_dir.clone())?
                 provide { BlotelApp } {
                     let outcome: Result<(), str> = scope {
                         let monitors = fork { monitor_loop() }
@@ -142,7 +161,7 @@ priv fn test_app_setup() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } 
 }
 
 test "otlp traces ingest end to end over loopback http" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         let key: str = test_app_setup()?
 
@@ -193,7 +212,7 @@ test "otlp traces ingest end to end over loopback http" {
 }
 
 test "health, login flow and dashboard pages respond" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         let _ = test_app_setup()?
 
@@ -255,7 +274,7 @@ test "health, login flow and dashboard pages respond" {
 }
 
 test "setup honors a claim token when one is configured" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         init_db()?
         set_setting("setup_token", "claim-abc123")?
@@ -282,7 +301,7 @@ test "setup honors a claim token when one is configured" {
 }
 
 test "sso signs the provider's customer in without a claim" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BlotelApp } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.SystemProcess, sql.sqlite.Memory, BlotelApp } {
         std.sys.Clock.sleep(std.time.seconds(1000))
         init_db()?
         set_setting("setup_token", "claim-abc123")?

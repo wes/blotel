@@ -1,0 +1,13 @@
+# Litestream replication for the Blotel SQLite file. Values come from the
+# container environment (entry.sh). The 30s sync interval trades up to 30s
+# of telemetry on a hard crash for ~50x fewer Class A requests than the 1s
+# default (~$0.25/mo instead of ~$13/mo per busy instance on Tigris).
+dbs:
+  - path: ${BLOTEL_DATA_DIR}/blotel.db
+    replica:
+      type: s3
+      bucket: ${BLOTEL_S3_BUCKET}
+      path: ${BLOTEL_S3_PREFIX}/db
+      endpoint: ${BLOTEL_S3_ENDPOINT}
+      region: auto
+      sync-interval: 30s

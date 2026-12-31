@@ -1,0 +1,94 @@
+/// Object storage (Tigris or any S3-compatible store).
+///
+/// The hot SQLite file is replicated continuously by Litestream (see
+/// entry.sh); this module moves finished archive files into the bucket
+/// and fetches them back for downloads. Requests are signed by curl's
+/// --aws-sigv4, so no crypto lives in-process. Everything here is a
+/// no-op until the BLOTEL_S3_* environment is configured.
+namespace blotel
+
+priv struct S3Conf {
+    bucket: str,
+    prefix: str,
+    endpoint: str,
+    access_key: str,
+    secret_key: str,
+}
+
+priv fn s3_conf() -> Option<S3Conf> needs { sql.Db } fails { sql.Error } {
+    let bucket: str = get_setting("s3_bucket")?
+    let key: str = get_setting("s3_access_key")?
+    let secret: str = get_setting("s3_secret_key")?
+    if bucket.is_empty() || key.is_empty() || secret.is_empty() { return .None }
+    let ep: str = get_setting("s3_endpoint")?
+    .Some(S3Conf {
+        bucket: bucket,
+        prefix: get_setting("s3_prefix")?,
+        endpoint: if ep.is_empty() { "fly.storage.tigris.dev" } else { ep },
+        access_key: key,
+        secret_key: secret,
+    })
+}
+
+pub fn s3_enabled() -> bool needs { sql.Db } fails { sql.Error } {
+    match s3_conf()? {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// curl, signed for the bucket. The caller appends the verb and URL.
+priv fn s3_base(access_key: str, secret_key: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sfS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "300")
+    std.sys.arg(mut cmd, "--aws-sigv4")
+    std.sys.arg(mut cmd, "aws:amz:auto:s3")
+    std.sys.arg(mut cmd, "--user")
+    std.sys.arg(mut cmd, "$access_key:$secret_key")
+    cmd
+}
+
+/// Uploads `local` into the bucket under `key` (the instance prefix is
+/// applied). Returns the canonical `s3://bucket/full-key` that replaces
+/// the local path in the archives table.
+pub fn s3_put_file(local: str, key: str) -> Result<str, str> needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    let .Some(c) = s3_conf()? else { return .Err("object storage not configured") }
+    let full: str = if c.prefix.is_empty() { key.clone() } else { "${c.prefix}/$key" }
+    let url: str = "https://${c.bucket}.${c.endpoint}/$full"
+    let stored: str = "s3://${c.bucket}/$full"
+    let cmd: std.sys.Command = s3_base(c.access_key.clone(), c.secret_key.clone())
+    std.sys.arg(mut cmd, "--upload-file")
+    std.sys.arg(mut cmd, local.clone())
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch { _ => return .Err("upload failed for $key") }
+    .Ok(stored)
+}
+
+/// Downloads `stored` (an s3:// path written by [[s3_put_file]]) into
+/// `out_path` on the local filesystem.
+pub fn s3_fetch(stored: str, out_path: str) -> Result<(), str> needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    let .Some(c) = s3_conf()? else { return .Err("object storage not configured") }
+    let head: str = "s3://${c.bucket}/"
+    if !stored.starts_with(head) { return .Err("archive lives in another bucket") }
+    let key: str = stored[head.len()..stored.len()]
+    let url: str = "https://${c.bucket}.${c.endpoint}/$key"
+    let cmd: std.sys.Command = s3_base(c.access_key.clone(), c.secret_key.clone())
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_path.clone())
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch { _ => return .Err("download failed") }
+    .Ok(())
+}
+
+test "s3 helpers refuse politely when unconfigured" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, std.sys.SystemProcess } {
+        init_db()?
+        assert !s3_enabled()?
+        let up: Result<str, str> = s3_put_file("/tmp/x", "archives/x")?
+        assert up is .Err(_)
+        let down: Result<(), str> = s3_fetch("s3://b/k", "/tmp/y")?
+        assert down is .Err(_)
+    }
+}
