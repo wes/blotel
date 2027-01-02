@@ -103,6 +103,11 @@ pub fn count_spans(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db 
     sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $from_ns AND start_ns < $to_ns".scalar<i64>()?
 }
 
+/// The first span ever recorded for the org, or 0 when there are none.
+pub fn earliest_span_ns(org_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(MIN(start_ns), 0) FROM spans WHERE org_id = $org_id".scalar<i64>()?
+}
+
 pub fn count_span_errors(org_id: i64, from_ns: i64, to_ns: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM spans WHERE org_id = $org_id AND start_ns >= $from_ns AND start_ns < $to_ns AND status = 2".scalar<i64>()?
 }

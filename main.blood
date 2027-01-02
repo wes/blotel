@@ -254,7 +254,8 @@ test "health, login flow and dashboard pages respond" {
         assert page_res.body_text()?.contains("Span throughput")
         assert page_res.body_text()?.contains("Error rate")
         assert page_res.body_text()?.contains("Log volume")
-        assert page_res.body_text()?.contains("/app?h=24")
+        assert page_res.body_text()?.contains("/app?r=24h")
+        assert page_res.body_text()?.contains("All time")
         // A wider window renders too, with spans charted as SVG paths.
         let _ = sql"INSERT INTO spans(org_id, trace_id, span_id, parent_span_id, name, kind, service, start_ns, dur_ns, status) VALUES (1,'te1','se1','','GET /x',2,'api',${now_ns() - 1000},5000000,0), (1,'te2','se2','','GET /x',2,'api',${now_ns() - 2000},7000000,2)".exec()?
         let wide: http.TestRes = http.call_req(http.TestReq.get("/app?h=24")
@@ -267,6 +268,15 @@ test "health, login flow and dashboard pages respond" {
         assert svc.body_text()?.contains("Latency")
         assert svc.body_text()?.contains("Top operations")
         assert svc.body_text()?.contains("spans / min")
+        // The whole history and free-form durations render too.
+        let allr: http.TestRes = http.call_req(http.TestReq.get("/app/services?r=all")
+            .header("cookie", "blotel_session=$token"))
+        assert allr.status == 200
+        assert allr.body_text()?.contains("All time")
+        let custom: http.TestRes = http.call_req(http.TestReq.get("/app?r=90m")
+            .header("cookie", "blotel_session=$token"))
+        assert custom.status == 200
+        assert custom.body_text()?.contains("Last 90 minutes")
 
         // The signed-out root redirects to login once an account exists.
         let mk_res: http.TestRes = http.call_req(http.TestReq.get("/"))

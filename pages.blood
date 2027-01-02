@@ -17,43 +17,154 @@ priv fn pct_ms(durs: [i64], p: u64) -> str {
 /// `bucket_ns`, aligned so the last bucket is the current one.
 @derive(Copy)
 priv struct Win {
-    hours: i64,
+    mins: i64,
     since: i64,
     bucket_ns: i64,
     n: u64,
     start_bucket: i64,
 }
 
-/// The `h` query parameter: 1 (default), 12 or 24 hours.
-pub fn parse_hours(raw: str) -> i64 {
-    if raw == "12" { 12 } else if raw == "24" { 24 } else { 1 }
-}
-
-priv fn win_of(now: i64, hours: i64) -> Win {
-    let (bucket_ns, n): (i64, i64) = if hours == 12 {
-        (600_000_000_000, 72)
-    } else if hours == 24 {
-        (1_200_000_000_000, 72)
-    } else {
-        (60_000_000_000, 60)
+/// The `r` query parameter: a duration such as "90m", "6h", "3d", "2w" or
+/// "2mo", or "all" for the entire history. Returns minutes; 0 means all time.
+pub fn parse_range(raw: str) -> i64 {
+    if raw == "all" { return 0 }
+    let n: u64 = raw.len()
+    if n == 0u64 { return 1440 }
+    let num: i64 = 0
+    let taken: u64 = 0u64
+    let stop: bool = false
+    for j in 0..n {
+        if stop {
+        } else {
+            let c: u8 = raw.byte(j)
+            if c >= 48u8 {
+                if c <= 57u8 {
+                    num = num * 10 + (c.to_i64() - 48)
+                    taken = j + 1u64
+                } else {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+        }
     }
-    let start_bucket: i64 = now / bucket_ns - n + 1
-    Win { hours: hours, since: start_bucket * bucket_ns, bucket_ns: bucket_ns, n: n.to_u64(), start_bucket: start_bucket }
+    if taken == 0u64 { return 1440 }
+    if num <= 0 { return 1440 }
+    let suffix: str = raw[taken..n].clone()
+    let mins: i64 = if suffix == "mo" { num * 43200 }
+        else if suffix == "w" { num * 10080 }
+        else if suffix == "d" { num * 1440 }
+        else if suffix == "h" { num * 60 }
+        else if suffix == "m" { num }
+        else if suffix == "" { num }
+        else { 1440 }
+    if mins > 5_256_000 { 5_256_000 } else { mins }
 }
 
-/// Page heading with the 1h/12h/24h range picker.
-priv fn heading(mut b: html.Buffer, title: str, path: str, hours: i64) {
+/// Range from the query string: prefer `r`; fall back to the legacy `h` hours.
+pub fn range_param(r: str, h: str) -> i64 {
+    if r != "" { return parse_range(r) }
+    if h == "1" { return 60 }
+    if h == "12" { return 720 }
+    if h == "24" { return 1440 }
+    1440
+}
+
+/// "Last 24 hours", "Last 90 minutes", "All time".
+pub fn range_label(mins: i64) -> str {
+    if mins == 0 { return "All time" }
+    if mins < 60 { return "Last $mins minutes" }
+    if mins == 60 { return "Last hour" }
+    if mins % 1440 == 0 {
+        let d: i64 = mins / 1440
+        if d % 30 == 0 {
+            let mo: i64 = d / 30
+            if mo == 1 { return "Last month" }
+            return "Last $mo months"
+        }
+        if d == 1 { return "Last 24 hours" }
+        if d % 7 == 0 {
+            let wk: i64 = d / 7
+            if wk > 1 { return "Last $wk weeks" }
+        }
+        return "Last $d days"
+    }
+    if mins % 60 == 0 { return "Last ${mins / 60} hours" }
+    "Last $mins minutes"
+}
+
+priv fn win_of(now: i64, mins: i64) -> Win {
+    let m: i64 = if mins < 5 { 5 } else { mins }
+    let dur_ns: i64 = m * 60_000_000_000
+    let step: i64 = (dur_ns / 72 + 59_999_999_999) / 60_000_000_000
+    let whole: i64 = if step < 1 { 1 } else { step }
+    let bucket_ns: i64 = whole * 60_000_000_000
+    let cnt: i64 = dur_ns / bucket_ns
+    let n: i64 = if cnt < 1 { 1 } else { cnt }
+    let start_bucket: i64 = now / bucket_ns - n + 1
+    Win { mins: m, since: start_bucket * bucket_ns, bucket_ns: bucket_ns, n: n.to_u64(), start_bucket: start_bucket }
+}
+
+/// A requested range of 0 (all time) becomes the span since the first span.
+priv fn window_mins(org_id: i64, now: i64, mins: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if mins != 0 { return mins }
+    let first: i64 = earliest_span_ns(org_id)?
+    if first == 0 { return 1440 }
+    if first >= now { return 1440 }
+    let m: i64 = (now - first) / 60_000_000_000 + 2
+    if m < 60 { return 60 }
+    m
+}
+
+/// Page heading with the time range picker: presets, quick-select chips and
+/// a free-form duration box ("90m", "3d", "2mo", "all").
+priv fn heading(mut b: html.Buffer, title: str, path: str, mins: i64) {
     b.open("div", [("class", "h1row")])
     b.element("h1", [], title)
-    b.open("div", [("class", "range")])
-    let choices: Vec<(i64, str)> = [(1, "1h"), (12, "12h"), (24, "24h")]
-    for (h, label) in choices {
-        let cls: str = if h == hours { "active" } else { "" }
-        b.open("a", [("href", "$path?h=$h"), ("class", cls)])
+    b.open("details", [("class", "rangepick")])
+    b.element("summary", [], range_label(mins))
+    b.open("div", [("class", "rp-panel")])
+    b.open("div", [("class", "rp-presets")])
+    let presets: Vec<(str, str, i64)> = [
+        ("15m", "Last 15 minutes", 15),
+        ("1h", "Last hour", 60),
+        ("6h", "Last 6 hours", 360),
+        ("12h", "Last 12 hours", 720),
+        ("24h", "Last 24 hours", 1440),
+        ("3d", "Last 3 days", 4320),
+        ("7d", "Last 7 days", 10080),
+        ("2w", "Last 2 weeks", 20160),
+        ("1mo", "Last month", 43200),
+        ("3mo", "Last 3 months", 129600),
+        ("6mo", "Last 6 months", 259200),
+        ("12mo", "Last 12 months", 518400),
+        ("all", "All time", 0),
+    ]
+    for (code, label, m) in presets {
+        let cls: str = if m == mins { "active" } else { "" }
+        b.open("a", [("href", "$path?r=$code"), ("class", cls)])
         b.text(label)
         b.close("a")
     }
     b.close("div")
+    b.open("div", [("class", "rp-custom")])
+    b.open("form", [("method", "get"), ("action", path.clone())])
+    b.void_element("input", [("name", "r"), ("placeholder", "Any duration, e.g. 90m"), ("autocomplete", "off")])
+    b.close("form")
+    b.element("p", [("class", "rp-hint")], "Press Enter to apply")
+    b.element("p", [("class", "rp-label")], "Quick select")
+    b.open("div", [("class", "rp-chips")])
+    let chips: Vec<str> = ["3h", "4d", "10d", "6w", "2mo", "all"]
+    for c in chips {
+        b.open("a", [("href", "$path?r=$c")])
+        b.text(c)
+        b.close("a")
+    }
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("details")
     b.close("div")
 }
 
@@ -126,9 +237,9 @@ priv fn avg_per_min(total: i64, w: Win) -> str {
     fmt_f64_1(total.to_f64() / minutes)
 }
 
-pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+pub fn page_overview(v: Viewer, mins: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
-    let w: Win = win_of(now, hours)
+    let w: Win = win_of(now, window_mins(v.org_id, now, mins)?)
     let prev_from: i64 = w.since - (now - w.since)
     let o: Overview = overview(v.org_id, w.since)?
     let spans_now: i64 = count_spans(v.org_id, w.since, now)?
@@ -150,7 +261,7 @@ pub fn page_overview(v: Viewer, hours: i64) -> http.Response needs { sql.Db, sql
     let x0: str = fmt_ns_short(w.since)
 
     let b: html.Buffer = html.Buffer.with_capacity(32768)
-    heading(mut b, "Overview", "/app", hours)
+    heading(mut b, "Overview", "/app", mins)
     b.open("div", [("class", "cards")])
     card_delta(mut b, "$spans_now", "spans", delta_note(spans_now, spans_prev))
     card_delta(mut b, "$logs_now", "log lines", delta_note(logs_now, logs_prev))
@@ -243,20 +354,20 @@ priv fn render_service_table(mut b: html.Buffer, org_id: i64, services: [Service
     b.close("table")
 }
 
-pub fn page_services(v: Viewer, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+pub fn page_services(v: Viewer, mins: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
-    let w: Win = win_of(now, hours)
+    let w: Win = win_of(now, window_mins(v.org_id, now, mins)?)
     let services: Vec<ServiceStat> = list_services(v.org_id, w.since)?
     let b: html.Buffer = html.Buffer.with_capacity(16384)
-    heading(mut b, "Services", "/app/services", hours)
+    heading(mut b, "Services", "/app/services", mins)
     b.element("p", [("class", "note")], "Throughput, error rate and latency for every service sending spans via OTLP.")
     render_service_table(mut b, v.org_id, services.view_of(), w)?
     page("Services", "Services", v.email, v.org_name, b.finish())?
 }
 
-pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+pub fn page_service_detail(v: Viewer, service: str, mins: i64) -> http.Response needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
     let now: i64 = now_ns()
-    let w: Win = win_of(now, hours)
+    let w: Win = win_of(now, window_mins(v.org_id, now, mins)?)
     let eps: Vec<EndpointStat> = service_endpoints(v.org_id, service, w.since)?
     let bks: Vec<Bucket> = service_buckets(v.org_id, service, w.since, w.bucket_ns)?
     let durs: Vec<i64> = service_durations(v.org_id, service, w.since)?
@@ -271,7 +382,7 @@ pub fn page_service_detail(v: Viewer, service: str, hours: i64) -> http.Response
     }
 
     let b: html.Buffer = html.Buffer.with_capacity(32768)
-    heading(mut b, service.clone(), "/app/services/$service", hours)
+    heading(mut b, service.clone(), "/app/services/$service", mins)
     b.open("div", [("class", "cards")])
     spark_card(mut b, avg_per_min(total, w), "spans / min", vol.view_of(), C_VOLUME)
     spark_card(mut b, pct1(errs, total), "error rate", errp.view_of(), C_ERROR)
